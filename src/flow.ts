@@ -419,7 +419,7 @@ async function uploadAsset(page: Page, job: Job, file: string, label: string): P
 const escapeRe = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Options read "<name>", "<name> Image|Video|Avatar" or "<voice> <description>".
-// Match exact name or name followed by recognized type suffixes/whitespace/newline to avoid prefix collisions (e.g. "Hassen" vs "HassenMarwen...").
+// Match exact name or name followed by recognized type suffixes/whitespace/newline to avoid prefix collisions (e.g. "Sam" vs "SamAndLinaFilm-scene-06").
 const optionByName = (list: Locator, name: string) => {
   const strictPattern = new RegExp(`^${escapeRe(name)}(?:\\s*(?:Image|Video|Avatar|Character|Voice|accessibility_new|[-—:])\\s*.*|[\\n\\r].*)?$`, "i");
   return list.getByRole("option", { name: strictPattern }).first();
