@@ -63,8 +63,8 @@ export type BatchRunner = (jobs: Job[]) => Promise<Map<string, BatchResult>>;
 const PAUSE_MIN_MS = Number(process.env.FLOW_MCP_PAUSE_MIN_S ?? 25) * 1000;
 const PAUSE_MAX_MS = Number(process.env.FLOW_MCP_PAUSE_MAX_S ?? 70) * 1000;
 // Parallel batches: how many generations are in flight at once, and the pause between two batches.
-const PARALLEL_MAX = Math.max(1, Number(process.env.FLOW_MCP_PARALLEL_MAX ?? 4));
-const BATCH_PAUSE_MS = Number(process.env.FLOW_MCP_BATCH_PAUSE_S ?? 5) * 1000;
+const PARALLEL_MAX = Math.max(1, Number(process.env.FLOW_MCP_PARALLEL_MAX ?? 3));
+const BATCH_PAUSE_MS = Number(process.env.FLOW_MCP_BATCH_PAUSE_S ?? 25) * 1000;
 
 export class JobQueue {
   private jobs = new Map<string, Job>();

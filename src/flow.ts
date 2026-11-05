@@ -17,6 +17,8 @@ export interface FlowState {
 }
 
 const IMAGE_TIMEOUT_MS = 3 * 60_000;
+const SUBMIT_GAP_MIN_MS = Number(process.env.FLOW_MCP_SUBMIT_GAP_MIN_S ?? 20) * 1000;
+const SUBMIT_GAP_MAX_MS = Number(process.env.FLOW_MCP_SUBMIT_GAP_MAX_S ?? 40) * 1000;
 const VIDEO_TIMEOUT_MS = 12 * 60_000;
 const FAILURE_TEXT = /failed|couldn.t|unable/i;
 
@@ -915,7 +917,9 @@ export async function runParallel(jobs: Job[]): Promise<Map<string, { files?: st
       results.set(job.id, { credits: job.credits });
       submitted.push(job);
       job.progress = "submitted, rendering with the rest of the batch";
-      await pause(page, 2500);
+      // Human pace between submits. 2.5 s apart made Flow answer "We noticed some unusual activity" on the 3rd job
+      // (live, 2026-11-05). Renders still overlap, so the batch is faster than one job at a time without rushing Flow.
+      if (job !== jobs[jobs.length - 1]) await pause(page, SUBMIT_GAP_MIN_MS + Math.random() * (SUBMIT_GAP_MAX_MS - SUBMIT_GAP_MIN_MS));
     } catch (err) {
       results.set(job.id, { error: err instanceof Error ? err.message : String(err), credits: 0 });
     }
@@ -950,7 +954,10 @@ export async function runParallel(jobs: Job[]): Promise<Map<string, { files?: st
     k += n;
     job.progress = undefined;
     if (mine.some((t) => t.error || !t.id)) {
-      results.set(job.id, { error: "Flow failed this generation in the batch (not charged); retake it.", credits: 0 });
+      const flagged = await page.evaluate(() => [...document.querySelectorAll("flow-error-tile")].some((e) => /unusual activity/i.test((e as HTMLElement).innerText)));
+      results.set(job.id, { error: flagged
+        ? "Flow refused this generation: \"We noticed some unusual activity\". Stop generating for a while; do not retry right away."
+        : "Flow failed this generation in the batch (not charged); retake it.", credits: 0 });
       continue;
     }
     try {
