@@ -414,12 +414,15 @@ async function uploadAsset(page: Page, job: Job, file: string, label: string): P
 
 const escapeRe = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-// Options read "<name>", "<name> Image|Video|Avatar" or "<voice> <description>", so match on the leading name.
-const optionByName = (list: Locator, name: string) =>
-  list.getByRole("option", { name: new RegExp(`^${escapeRe(name)}`, "i") }).first();
+// Options read "<name>", "<name> Image|Video|Avatar" or "<voice> <description>".
+// Match exact name or name followed by recognized type suffixes/whitespace/newline to avoid prefix collisions (e.g. "Hassen" vs "HassenMarwen...").
+const optionByName = (list: Locator, name: string) => {
+  const strictPattern = new RegExp(`^${escapeRe(name)}(?:\\s*(?:Image|Video|Avatar|Character|Voice|accessibility_new|[-—:])\\s*.*|[\\n\\r].*)?$`, "i");
+  return list.getByRole("option", { name: strictPattern }).first();
+};
 
 // The frame pickers attach on click; the ingredients picker only previews and needs "Add to prompt".
-// Option names are "<asset name>" or "<asset name> Image|Video", so match on the prefix.
+// Option names are "<asset name>" or "<asset name> Image|Video".
 export async function attachAsset(page: Page, opener: Locator, assetName: string): Promise<void> {
   const list = page.getByRole("listbox", { name: "Asset list" });
   const all = page.getByRole("tab", { name: "All", exact: true });
@@ -438,23 +441,33 @@ export async function attachAsset(page: Page, opener: Locator, assetName: string
     opened = await Promise.race([shows(list, 5000), shows(all, 5000)]);
   }
   if (!opened) throw new Error(`Flow's media picker did not open (three tries) while attaching "${assetName}". Nothing was generated.`);
-  // The picker reopens on whichever tab was used last (Characters, after a character), so start from All each time.
-  if ((await all.isVisible().catch(() => false)) && (await all.getAttribute("aria-selected")) !== "true") {
-    await all.click();
-    await pause(page, 1000);
-  }
-  await list.waitFor({ state: "visible", timeout: 10_000 });
+
+  const isChar = Boolean(characterLook(assetName));
+  const tabs = isChar
+    ? ["Characters", "All", "Uploads", "Avatars", "Voices"]
+    : ["All", "Characters", "Uploads", "Avatars", "Voices"];
+
   let option = optionByName(list, assetName);
-  // Voices, characters and avatars live behind their own tabs, so look there when "All" does not have it.
-  if (!(await option.isVisible().catch(() => false))) {
-    for (const tab of ["Voices", "Characters", "Avatars", "Uploads"]) {
-      const t = page.getByRole("tab", { name: tab, exact: true });
-      if (!(await t.isVisible().catch(() => false))) continue;
-      await t.click();
-      await pause(page, 1200);
-      option = optionByName(list, assetName);
-      if (await option.isVisible().catch(() => false)) break;
+  let found = false;
+
+  for (const tab of tabs) {
+    const t = page.getByRole("tab", { name: tab, exact: true });
+    if (await t.isVisible().catch(() => false)) {
+      const selected = (await t.getAttribute("aria-selected")) === "true";
+      if (!selected) {
+        await t.click();
+        await pause(page, 1000);
+      }
     }
+    option = optionByName(list, assetName);
+    if (await option.isVisible().catch(() => false)) {
+      found = true;
+      break;
+    }
+  }
+
+  if (!found) {
+    option = optionByName(list, assetName);
   }
   await option.waitFor({ state: "visible", timeout: 10_000 });
   await option.click();
@@ -776,7 +789,9 @@ export async function runGeneration(job: Job): Promise<string[]> {
 
   await ensureProjectGrid(page);
   const agent = page.getByRole("button", { name: "Agent", exact: true });
-  if ((await agent.getAttribute("aria-pressed")) === "true") await agent.click();
+  if (await agent.isVisible({ timeout: 2000 }).catch(() => false)) {
+    if ((await agent.getAttribute("aria-pressed").catch(() => null)) === "true") await agent.click().catch(() => {});
+  }
   const clear = page.getByRole("button", { name: "Clear prompt" });
   if (await clear.isVisible().catch(() => false)) await clear.click();
 
