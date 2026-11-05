@@ -345,7 +345,9 @@ async function pickModel(page: Page, model: string): Promise<void> {
   const items = page.getByRole("menuitem");
   await items.first().waitFor({ state: "visible", timeout: 5000 });
   const names = (await items.allInnerTexts()).map((t) => t.replace(/\s+/g, " ").trim());
-  const index = latest ? newestNanoBanana(names) : names.findIndex((n) => n.toLowerCase().includes(model.toLowerCase()));
+  const tokens = model.toLowerCase().split(/[\s-]+/).filter(Boolean);
+  let index = latest ? newestNanoBanana(names) : names.findIndex((n) => n.toLowerCase().includes(model.toLowerCase()));
+  if (index < 0 && !latest) index = names.findIndex((n) => tokens.every((t) => n.toLowerCase().split(/[\s-]+/).includes(t)));
   const shown = (await button.innerText()).replace(/\s+/g, " ");
   if (index < 0 || (latest && shown.includes(names[index]))) {
     // Nothing to change (already the newest, or no numbered Nano Banana here at all): close the menu, pick nothing.
@@ -786,8 +788,17 @@ export async function runGeneration(job: Job): Promise<string[]> {
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
   const s = job.params;
-
   await ensureProjectGrid(page);
+  const before = await submitGeneration(page, job);
+  const variants = s.variants ?? 1;
+  const fresh = await waitForNewMedia(page, before, variants, s.type === "image" ? IMAGE_TIMEOUT_MS : VIDEO_TIMEOUT_MS, job, s.type === "image" ? "image" : "video");
+  job.progress = undefined;
+  return saveResults(page, job, fresh);
+}
+
+// Fills the composer for one job and presses Start generation. Returns the grid snapshot taken just before.
+async function submitGeneration(page: Page, job: Job): Promise<string[]> {
+  const s = job.params;
   const agent = page.getByRole("button", { name: "Agent", exact: true });
   if (await agent.isVisible({ timeout: 2000 }).catch(() => false)) {
     if ((await agent.getAttribute("aria-pressed").catch(() => null)) === "true") await agent.click().catch(() => {});
@@ -833,11 +844,12 @@ export async function runGeneration(job: Job): Promise<string[]> {
   await scrollToTop(page);
   const before = await mediaIds(page);
   await start.click();
+  return before;
+}
 
-  const variants = s.variants ?? 1;
-  const fresh = await waitForNewMedia(page, before, variants, s.type === "image" ? IMAGE_TIMEOUT_MS : VIDEO_TIMEOUT_MS, job, s.type === "image" ? "image" : "video");
-  job.progress = undefined;
-
+// Renames each finished tile to the job's own stem and downloads it.
+async function saveResults(page: Page, job: Job, fresh: string[]): Promise<string[]> {
+  const s = job.params;
   mkdirSync(s.output_dir, { recursive: true });
   const files: string[] = [];
   for (const [i, id] of fresh.entries()) {
@@ -858,6 +870,97 @@ export async function runGeneration(job: Job): Promise<string[]> {
     await pause(page, 1500);
   }
   return files;
+}
+
+// New tiles above the first tile that existed before the batch, top first (= newest first), our uploads excluded.
+async function batchTiles(page: Page, known: string[]): Promise<{ id?: string; busy: boolean; error: boolean; kind: string }[]> {
+  await scrollToTop(page);
+  return page.evaluate(([ids, js]: [string[], string]) => {
+    const idOf = eval(js) as (t: Element) => string | undefined;
+    const seen = new Set(ids);
+    const out: { id?: string; busy: boolean; error: boolean; kind: string }[] = [];
+    for (const t of document.querySelectorAll("flow-grid-tile-container")) {
+      const id = idOf(t);
+      const label = t.getAttribute("aria-label") ?? "";
+      if (id && seen.has(id)) break;
+      if (label.startsWith("fm-")) continue;
+      const error = !!t.querySelector("flow-error-tile");
+      out.push({
+        id,
+        error,
+        kind: t.querySelector("flow-video-tile") ? "video" : t.querySelector("flow-image-tile") ? "image" : "other",
+        busy: !error && (/\d+%/.test((t as HTMLElement).innerText) ||
+          (!!t.querySelector("flow-video-tile") && !t.querySelector('img[alt="Generated video thumbnail"], video'))),
+      });
+    }
+    return out;
+  }, [known, TILE_ID_JS] as [string[], string]);
+}
+
+// Parallel batch: submits every job back to back (Flow renders them at the same time), then waits once for all of
+// them. Flow lists new tiles newest first, so the tiles read bottom-up follow the submit order, `variants` per job.
+// Matching by position (not by prompt or title) is used because Flow retitles tiles while they render.
+export async function runParallel(jobs: Job[]): Promise<Map<string, { files?: string[]; error?: string; credits?: number }>> {
+  const results = new Map<string, { files?: string[]; error?: string; credits?: number }>();
+  const state = await getFlowState();
+  if (!state.signedIn || !state.inProject) throw new Error(state.hint);
+  const page = await getFlowPage();
+  await ensureProjectGrid(page);
+  await scrollToTop(page);
+  const known = await mediaIds(page);
+  const submitted: Job[] = [];
+  for (const job of jobs) {
+    try {
+      await submitGeneration(page, job);
+      results.set(job.id, { credits: job.credits });
+      submitted.push(job);
+      job.progress = "submitted, rendering with the rest of the batch";
+      await pause(page, 2500);
+    } catch (err) {
+      results.set(job.id, { error: err instanceof Error ? err.message : String(err), credits: 0 });
+    }
+  }
+  if (!submitted.length) return results;
+  const expected = submitted.reduce((n, j) => n + (j.params.variants ?? 1), 0);
+  const timeout = submitted.some((j) => j.params.type === "video") ? VIDEO_TIMEOUT_MS : IMAGE_TIMEOUT_MS;
+  const deadline = Date.now() + timeout + submitted.length * 20_000;
+  let tiles: Awaited<ReturnType<typeof batchTiles>> = [];
+  let settled = "";
+  for (;;) {
+    await pause(page, 3000);
+    tiles = await batchTiles(page, known);
+    const done = tiles.filter((t) => !t.busy).length;
+    for (const j of submitted) j.progress = `batch: ${done}/${expected} finished`;
+    if (tiles.length >= expected && done >= expected) {
+      const key = tiles.map((t) => t.id ?? "?").join("|");
+      if (key === settled) break; // same ids twice running: Flow has stopped retitling
+      settled = key;
+      continue;
+    }
+    if (Date.now() > deadline) {
+      for (const j of submitted) results.set(j.id, { error: `Timed out: ${done}/${expected} results finished in the batch.` });
+      return results;
+    }
+  }
+  const ordered = tiles.slice(0, expected).reverse(); // oldest (first submitted) first
+  let k = 0;
+  for (const job of submitted) {
+    const n = job.params.variants ?? 1;
+    const mine = ordered.slice(k, k + n);
+    k += n;
+    job.progress = undefined;
+    if (mine.some((t) => t.error || !t.id)) {
+      results.set(job.id, { error: "Flow failed this generation in the batch (not charged); retake it.", credits: 0 });
+      continue;
+    }
+    try {
+      const files = await saveResults(page, job, mine.map((t) => t.id!));
+      results.set(job.id, { files, credits: job.credits });
+    } catch (err) {
+      results.set(job.id, { error: err instanceof Error ? err.message : String(err), credits: job.credits });
+    }
+  }
+  return results;
 }
 
 export interface FlowAsset {

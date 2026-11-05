@@ -6,7 +6,7 @@ import { assemble, localVoices, speakLocally, voiceTrack } from "./assemble.js";
 import { GEMINI_VOICES, geminiKey, saveGeminiKey, speakWithGemini } from "./gemini.js";
 import { extractLastFrame } from "./chain.js";
 import { burnCaptions, captionedName, captionSetup, previewCaptions, transcribe } from "./captions.js";
-import { characterLook, createCharacter, downloadAsset, trashAsset, editCharacter, getFlowState, listAssets, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runGeneration } from "./flow.js";
+import { characterLook, createCharacter, downloadAsset, trashAsset, editCharacter, getFlowState, listAssets, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runGeneration, runParallel } from "./flow.js";
 import { JobQueue, type Job } from "./queue.js";
 import { BIN, COMPUTER, IS_MAC, IS_WIN, moveToBin } from "./platform.js";
 import { TECHNIQUES, techniqueById } from "./techniques.js";
@@ -24,7 +24,7 @@ const sceneSchema = z.object({
     .optional()
     .describe("Model label as shown in Flow, e.g. 'Omni 1.1 Flash', 'Veo 3.1 - Fast', 'Veo 3.1 - Quality', 'Nano Banana Pro'. Images default to the newest Nano Banana (2.1 today); video omitted keeps Flow's current model."),
   aspect_ratio: z.enum(["16:9", "9:16", "1:1", "4:3", "3:4"]).optional().describe("Video supports 16:9 and 9:16 only."),
-  duration: z.union([z.literal(4), z.literal(6), z.literal(8), z.literal(10)]).optional().describe("Video length in seconds. Omni models only; Veo 3.1 clips are fixed at 8s."),
+  duration: z.number().int().min(3).max(15).optional().describe("Video length in seconds (Flow offers 4/6/8/10 on Omni 1.1, 3-15 on Omni Flash 1.2; Veo 3.1 is fixed at 8 s). Must be an option Flow shows for the chosen model."),
   resolution: z.enum(["360p", "720p"]).optional().describe("Video resolution. Omni models only."),
   max_credits: z.number().int().min(0).default(25).describe("Safety cap: the scene is skipped (nothing spent) if Flow quotes more credits than this."),
   variants: z.number().int().min(1).max(4).optional().describe("Outputs per prompt (each one spends credits). Default 1."),
@@ -44,6 +44,14 @@ const sceneSchema = z.object({
     .boolean()
     .optional()
     .describe("Use the previous scene's finished image as an extra reference, so this scene inherits its exact drawing of the characters, style and palette. Best way to keep a set of stills on-model."),
+  parallel: z
+    .boolean()
+    .optional()
+    .describe("Submit this scene together with the other parallel scenes of the call (up to FLOW_MCP_PARALLEL_MAX, default 4, at once) and collect them together: a 60 s film renders in a few batches instead of one job at a time. Not with chain_previous/reference_previous."),
+  builder_lock: z
+    .boolean()
+    .optional()
+    .describe("The prompt already carries its own identity text (written by a prompt builder): add NO character lock and NO stored look to it."),
   chain_previous: z
     .boolean()
     .optional()
@@ -347,7 +355,7 @@ export class LocalCore implements Core {
     if (job.params.agent_scenes) return runAgentBatch(job);
     if (job.params.edit_asset) return runEdit(job);
     return runGeneration(job);
-  });
+  }, (jobs) => runParallel(jobs));
 
   async status({ detailed }: Args<"status">) {
     const flow = await getFlowState(detailed && !this.queue.busy);
@@ -370,7 +378,8 @@ export class LocalCore implements Core {
     const queued = this.queue.list().filter((j) => j.params.output_dir === output_dir).map((j) => Number(j.params.file_stem.match(/\d+/)?.[0] ?? 0));
     const offset = Math.max(0, ...onDisk, ...queued);
     const jobs: Job[] = [];
-    for (const [i, { chain_previous, reference_previous, technique, ...scene }] of scenes.entries()) {
+    const group = `g-${Date.now().toString(36)}`;
+    for (const [i, { chain_previous, reference_previous, technique, parallel: _parallel, builder_lock, ...scene }] of scenes.entries()) {
       const phrase = technique ? techniqueById(technique)!.phrase : "";
       // A referenced character must come out identical, not merely similar, so the scene says so explicitly. The
       // wording stays medium-neutral: the same lock has to serve a flat cartoon character and a photoreal avatar.
@@ -378,8 +387,10 @@ export class LocalCore implements Core {
         .filter((r) => r.startsWith("asset:"))
         .map((r) => r.slice(6).trim())
         .filter((n) => characterLook(n) !== undefined || /^[\w .'-]{1,60}$/.test(n));
-      const lock = cast.length
-        ? ` CHARACTER LOCK — ${cast.join(" and ")} must match the reference image exactly, as if copying it: same head shape and size, same face, same eyes, same hair, same skin, same build and proportions, same clothing items in the same colours, same hands, and the same rendering style and level of realism as the reference. Never redesign, restyle, re-proportion, re-age or re-colour them, and never swap an item for a similar one.${cast
+      // One sentence per character against ITS OWN reference: a single "the reference image" for several people made
+      // the model blend them, and "as if copying it" made it copy the photo's pose and clothes instead of acting.
+      const lock = cast.length && !builder_lock
+        ? ` CHARACTER LOCK — ${cast.map((n) => `${n} looks exactly like the ${n} reference image: same face, eyes, hair, skin, build and proportions`).join("; ")}. Keep their age and rendering realism; the action, pose and outfit come from this prompt.${cast
             .map((n) => (characterLook(n) ? ` ${n} is exactly: ${characterLook(n)}.` : ""))
             .join("")}`
         : "";
@@ -389,6 +400,7 @@ export class LocalCore implements Core {
       jobs.push(
         this.queue.add({
           ...scene,
+          parallel_group: _parallel && !chain_previous && !reference_previous ? group : undefined,
           prompt: `${scene.prompt.trim().replace(/\.?$/, ".")}${phrase ? ` ${phrase}` : ""}${lock}${inherit}`,
           chain_from: chain_previous ? jobs[i - 1].id : undefined,
           reference_from: reference_previous ? jobs[i - 1].id : undefined,
