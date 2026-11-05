@@ -124,6 +124,9 @@ export class JobQueue {
   private async work(): Promise<void> {
     if (this.working) return;
     this.working = true;
+    // Let the caller finish queueing the whole call first: add() runs work() for the first scene immediately, and a
+    // parallel group read at that moment held only that scene (scene 1 always ran alone, live test 2026-11-05).
+    await new Promise((r) => setTimeout(r, 0));
     try {
       for (;;) {
         const job = this.list().find((j) => j.status === "queued");
