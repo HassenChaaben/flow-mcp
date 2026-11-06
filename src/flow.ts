@@ -907,6 +907,53 @@ const gridLabels = (page: Page) =>
 const flaggedUnusual = (page: Page) =>
   page.evaluate(() => [...document.querySelectorAll("flow-error-tile")].some((e) => /unusual activity/i.test((e as HTMLElement).innerText)));
 
+// The prompt Flow stored for a finished tile: hover -> "Reuse prompt" puts it in the composer (mapped live
+// 2026-11-06 on video tiles: hover buttons Favorite | Reuse prompt | More options).
+async function storedPrompt(page: Page, id: string): Promise<string> {
+  await scrollToTop(page);
+  const tile = mediaTile(page, id);
+  await hoverTile(page, tile, 500);
+  await tile.getByRole("button", { name: "Reuse prompt" }).click({ timeout: 5000 });
+  await pause(page, 1000);
+  return page.locator(".ProseMirror").first().innerText();
+}
+
+async function clearComposer(page: Page): Promise<void> {
+  const clear = page.getByRole("button", { name: "Clear prompt" });
+  if (await clear.isVisible().catch(() => false)) await clear.click().catch(() => {});
+  await pause(page, 400);
+}
+
+// owner[tile] = index of the job whose prompt it holds, or -1. Scenes of one film share most of their text (tone,
+// identity lines), so only the words that appear in ONE job's prompt count. A tile goes to the job with the highest
+// share of its own words found; ties or weak matches (< 60 %) stay unassigned rather than guessed.
+export function assignByPrompt(jobPrompts: string[], tilePrompts: (string | undefined)[], capacity: number[]): number[] {
+  const bags = jobPrompts.map(words);
+  const own = bags.map((b, i) => new Set([...b].filter((w) => !bags.some((o, k) => k !== i && o.has(w)))));
+  const owner = tilePrompts.map(() => -1);
+  const left = [...capacity];
+  const pairs: { tile: number; job: number; score: number }[] = [];
+  tilePrompts.forEach((tp, tile) => {
+    if (!tp) return;
+    const have = words(tp);
+    own.forEach((set, job) => {
+      // identical prompts (two takes of one scene in one batch) have no own words: match them on all their words
+      const want = set.size ? set : bags[job];
+      const hit = [...want].filter((w) => have.has(w)).length;
+      pairs.push({ tile, job, score: want.size ? hit / want.size : 0 });
+    });
+  });
+  pairs.sort((a, b) => b.score - a.score);
+  for (const { tile, job, score } of pairs) {
+    if (score < 0.6 || owner[tile] >= 0 || left[job] <= 0) continue;
+    const rival = pairs.find((p) => p.tile === tile && p.job !== job && left[p.job] > 0 && own[p.job].size && own[job].size);
+    if (rival && rival.score === score) continue;
+    owner[tile] = job;
+    left[job]--;
+  }
+  return owner;
+}
+
 // Parallel batch: submits every job back to back (Flow renders them at the same time), then waits once for all of
 // them. Flow lists new tiles newest first, so the tiles read bottom-up follow the submit order, `variants` per job.
 // Matching by position (not by prompt or title) is used because Flow retitles tiles while they render.
@@ -988,12 +1035,29 @@ export async function runParallel(jobs: Job[]): Promise<Map<string, { files?: st
     for (const j of submitted) results.set(j.id, { error: `The grid shows ${tiles.length} new tiles but this batch made ${expected}; something else generated in the project meanwhile. Nothing was saved - download the clips by title (flow_download).`, credits: j.credits });
     return results;
   }
-  const ordered = tiles.slice(0, expected).reverse(); // oldest (first submitted) first
-  let k = 0;
-  for (const job of submitted) {
+  // Which clip belongs to which job is read from the prompt Flow stored on each tile ("Reuse prompt"). The grid is
+  // NOT reliably in submit order: live 2026-11-06 a 2-scene batch came back with the clips swapped, so scene 1 was
+  // saved with scene 2's action. Position is only a last resort for tiles whose prompt cannot be read (failed tiles).
+  const batch = tiles.slice(0, expected);
+  const stored: (string | undefined)[] = [];
+  for (const [i, t] of batch.entries()) {
+    for (const j of submitted) j.progress = `reading the prompt of result ${i + 1} of ${batch.length}`;
+    stored.push(t.error || !t.id ? undefined : await storedPrompt(page, t.id).catch(() => undefined));
+  }
+  await clearComposer(page);
+  const owner = assignByPrompt(submitted.map((j) => j.params.prompt), stored, submitted.map((j) => j.params.variants ?? 1));
+  for (const [ti, t] of batch.entries()) if (!t.error && t.id && owner[ti] < 0) {
+    for (const j of submitted) results.set(j.id, { error: "Could not tell which new clip belongs to which scene (stored prompts did not match). Nothing was saved; download by title with flow_download.", credits: j.credits });
+    return results;
+  }
+  const ordered = [...batch].reverse(); // oldest first: only used for tiles without a readable prompt
+  for (const [si, job] of submitted.entries()) {
     const n = job.params.variants ?? 1;
-    const mine = ordered.slice(k, k + n);
-    k += n;
+    let mine = batch.filter((_, ti) => owner[ti] === si);
+    if (mine.length < n) {
+      const spare = ordered.filter((t) => (t.error || !t.id) && owner[batch.indexOf(t)] < 0);
+      for (const t of spare.slice(0, n - mine.length)) { mine.push(t); owner[batch.indexOf(t)] = si; }
+    }
     job.progress = undefined;
     if (mine.some((t) => t.error || !t.id)) {
       const flagged = await flaggedUnusual(page);
@@ -1116,7 +1180,7 @@ async function savePortrait(page: Page, name: string): Promise<string> {
 // Opens an existing character and restyles its portrait in place (Nano Banana, free) instead of making a new one.
 // Without a change it only saves the character's current portrait: for a look changed by hand in Flow, or an edit whose
 // portrait never reached disk.
-export async function editCharacter(name: string, change?: string, job?: Job): Promise<{ name: string; portrait?: string; note?: string }> {
+export async function editCharacter(name: string, change?: string, job?: Job, renameTo?: string): Promise<{ name: string; portrait?: string; note?: string }> {
   const state = await getFlowState();
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
@@ -1125,12 +1189,26 @@ export async function editCharacter(name: string, change?: string, job?: Job): P
   await openProjectNav(page, "Characters");
   await pause(page, 2500);
 
-  const card = page.locator("flow-character-tile").filter({ hasText: name }).first();
+  // Exact name: a tile's text is "<name> accessibility_new", and hasText alone made "Marwen" also match "Marwen-old".
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // textContent is the name followed by icon ligatures, e.g. "Marwenaccessibility_newfavoritemore_vert" (2026-11-06).
+  const exact = new RegExp(`^\\s*${escaped}\\s*(accessibility_new|favorite|more_vert|person|\\s)*$`);
+  const card = page.locator("flow-character-tile").filter({ hasText: exact }).first();
   if (!(await card.isVisible().catch(() => false))) throw new Error(`No character called "${name}". Use flow_characters to list them.`);
   await card.scrollIntoViewIfNeeded();
   await card.click();
   await page.waitForURL(/\/character\/[0-9a-f-]{36}/, { timeout: 20_000 });
   await pause(page, 2000);
+
+  if (renameTo) {
+    // Same textbox the new-character flow fills (mapped 2026-09-20); Enter commits it.
+    const box = page.getByRole("textbox", { name: "Character name" });
+    await box.waitFor({ state: "visible", timeout: 15_000 });
+    await box.fill(renameTo);
+    await box.press("Enter");
+    await pause(page, 1500);
+    name = renameTo;
+  }
 
   if (change) {
     const portraitImg = page.getByRole("img", { name: "Generated character image" }).first();

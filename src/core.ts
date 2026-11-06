@@ -235,6 +235,7 @@ export const shapes = {
   characters: {},
   character_edit: {
     name: z.string().min(1).describe("Character to change, as listed by flow_characters."),
+    rename_to: z.string().min(1).max(60).optional().describe("New name for the character (e.g. to retire an old version before creating a better one under the same name)."),
     change: z
       .string()
       .min(1)
@@ -641,9 +642,10 @@ export class LocalCore implements Core {
     return { ...made, use_as: `asset:${a.name}` };
   }
 
-  async character_edit({ name, change, look }: Args<"character_edit">) {
+  async character_edit({ name, change, look, rename_to }: Args<"character_edit">) {
     if (this.queue.busy) throw new Error(BUSY);
-    const out = await editCharacter(name, change);
+    const out = await editCharacter(name, change, undefined, rename_to);
+    if (rename_to) name = rename_to;
     // Every scene that references the character quotes this description in its character lock, so it has to describe
     // the NEW look - "deep navy coat" left in it would argue with a portrait whose coat is now red.
     if (look) rememberCharacter(name, look);
