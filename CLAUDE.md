@@ -73,6 +73,7 @@ The preview tool could not read the project while it lived in ~/Desktop; check t
   textbox `Character name`, `Select a voice`, `Character personality`, `Reroll`, `Portrait`, `Create body`, `Done editing`.
   Afterwards the composer shows the character as a chip.
 - Scenes nav is just a filter; scenes are made via tile menu `Add to scene` / Add media → `New scene`. Assembly is done locally (flow_assemble) instead.
+- Batch view trap: top-bar `Settings` > View mode has radios Grid / Batch; Batch groups generations into one tile and breaks tile counting. `ensureGridView` forces Grid before every run and parallel batch.
 - Edit composer shows no credit quote before starting, so `max_credits` cannot be enforced for edits; cost must be measured with one paid run before building `flow_edit`.
 - Edit run (paid, 2026-09-19): in `/edit/<uuid>` type into the last `.ProseMirror`, `Start generation`; progress shows as
   "NN% <prompt>" text in the view and vanishes when done (~80 s for 4 s); URL does not change; the result is a NEW video

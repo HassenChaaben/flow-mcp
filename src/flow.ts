@@ -784,6 +784,43 @@ async function ensureProjectGrid(page: Page): Promise<void> {
   await scrollToTop(page);
 }
 
+// Flow's grid has two view modes (top-bar Settings > View mode: Grid | Batch). In Batch view a generation is grouped
+// into one batch tile, so tile counting and the parallel batch logic see the wrong thing. Force Grid before a run.
+// Older Flow pages have no view modes: no top-bar Settings button means nothing to do. The composer has its own
+// "Settings" button inside flow-base-prompt-box, which is not this one.
+async function ensureGridView(page: Page): Promise<void> {
+  const settings = page.getByRole("button", { name: "Settings", exact: true }).and(page.locator(":not(flow-base-prompt-box *)"));
+  const button = settings.first();
+  if (!(await button.isVisible().catch(() => false))) return;
+  const gridRadio = () => page.locator(".cdk-overlay-container [role=radio]").filter({ hasText: /Grid\s*$/ }).first();
+  const open = async (): Promise<boolean> => {
+    await button.click({ timeout: 5000 }).catch(() => {});
+    await pause(page, 700);
+    return gridRadio().isVisible().catch(() => false);
+  };
+  const isChecked = async () => (await gridRadio().getAttribute("aria-checked").catch(() => null)) === "true";
+  const close = async () => {
+    await page.keyboard.press("Escape");
+    await pause(page, 400);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur()).catch(() => {});
+  };
+  if (!(await open())) {
+    await close();
+    return;
+  }
+  if (await isChecked()) {
+    await close();
+    return;
+  }
+  await gridRadio().click({ timeout: 5000 }).catch(() => {});
+  await pause(page, 1500);
+  await close();
+  const reopened = await open();
+  const ok = reopened && (await isChecked());
+  await close();
+  if (!ok) throw new Error("Flow's grid is in Batch view and could not be switched to Grid; set View mode = Grid in Flow's top-bar Settings, then retry.");
+}
+
 // Drives one generation in the Flow tab and returns the downloaded file paths.
 export async function runGeneration(job: Job): Promise<string[]> {
   const state = await getFlowState();
@@ -791,6 +828,7 @@ export async function runGeneration(job: Job): Promise<string[]> {
   const page = await getFlowPage();
   const s = job.params;
   await ensureProjectGrid(page);
+  await ensureGridView(page);
   const before = await submitGeneration(page, job);
   const variants = s.variants ?? 1;
   const fresh = await waitForNewMedia(page, before, variants, s.type === "image" ? IMAGE_TIMEOUT_MS : VIDEO_TIMEOUT_MS, job, s.type === "image" ? "image" : "video");
@@ -963,6 +1001,7 @@ export async function runParallel(jobs: Job[]): Promise<Map<string, { files?: st
   if (!state.signedIn || !state.inProject) throw new Error(state.hint);
   const page = await getFlowPage();
   await ensureProjectGrid(page);
+  await ensureGridView(page);
   await scrollToTop(page);
   const known = await mediaIds(page);
   const knownLabels = await gridLabels(page);
