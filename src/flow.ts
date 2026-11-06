@@ -933,9 +933,13 @@ export async function runParallel(jobs: Job[]): Promise<Map<string, { files?: st
   for (;;) {
     await pause(page, 3000);
     tiles = await batchTiles(page, known);
-    const done = tiles.filter((t) => !t.busy).length;
+    // Only the newest `expected` tiles are this batch. Video tiles at rest are keyed by a signed URL that can change,
+    // so older tiles may not match `known` and slip into the list: counting them made a 3-clip batch read "15/3
+    // finished" and stop while the last clip was still rendering (live 2026-11-06, clip lost: "menu offered: Delete").
+    const top = tiles.slice(0, expected);
+    const done = top.filter((t) => !t.busy).length;
     for (const j of submitted) j.progress = `batch: ${done}/${expected} finished`;
-    if (tiles.length >= expected && done >= expected) {
+    if (top.length >= expected && done >= expected) {
       const key = tiles.map((t) => t.id ?? "?").join("|");
       if (key === settled) break; // same ids twice running: Flow has stopped retitling
       settled = key;
