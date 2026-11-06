@@ -1228,9 +1228,9 @@ export async function editCharacter(name: string, change?: string, job?: Job, re
   await openProjectNav(page, "Characters");
   await pause(page, 2500);
 
-  // Exact name: a tile's text is "<name> accessibility_new", and hasText alone made "Marwen" also match "Marwen-old".
+  // Exact name: a tile's text is "<name> accessibility_new", and hasText alone made "Sam" also match "Sam-old".
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  // textContent is the name followed by icon ligatures, e.g. "Marwenaccessibility_newfavoritemore_vert" (2026-11-06).
+  // textContent is the name followed by icon ligatures, e.g. "Samaccessibility_newfavoritemore_vert" (2026-11-06).
   const exact = new RegExp(`^\\s*${escaped}\\s*(accessibility_new|favorite|more_vert|person|\\s)*$`);
   const card = page.locator("flow-character-tile").filter({ hasText: exact }).first();
   if (!(await card.isVisible().catch(() => false))) throw new Error(`No character called "${name}". Use flow_characters to list them.`);
