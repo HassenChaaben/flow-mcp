@@ -875,16 +875,19 @@ async function saveResults(page: Page, job: Job, fresh: string[]): Promise<strin
 }
 
 // New tiles above the first tile that existed before the batch, top first (= newest first), our uploads excluded.
-async function batchTiles(page: Page, known: string[]): Promise<{ id?: string; busy: boolean; error: boolean; kind: string }[]> {
+// A tile is old when its id OR its title was in the grid before the batch: a video at rest is keyed by a signed URL
+// that Flow re-signs, so ids alone let old tiles slip in as "new" (a 3-clip batch read "15/3 finished").
+async function batchTiles(page: Page, known: string[], knownLabels: string[] = []): Promise<{ id?: string; busy: boolean; error: boolean; kind: string }[]> {
   await scrollToTop(page);
-  return page.evaluate(([ids, js]: [string[], string]) => {
+  return page.evaluate(([ids, labels, js]: [string[], string[], string]) => {
     const idOf = eval(js) as (t: Element) => string | undefined;
     const seen = new Set(ids);
+    const seenLabels = new Set(labels);
     const out: { id?: string; busy: boolean; error: boolean; kind: string }[] = [];
     for (const t of document.querySelectorAll("flow-grid-tile-container")) {
       const id = idOf(t);
       const label = t.getAttribute("aria-label") ?? "";
-      if (id && seen.has(id)) break;
+      if ((id && seen.has(id)) || (label && seenLabels.has(label))) break;
       if (label.startsWith("fm-")) continue;
       const error = !!t.querySelector("flow-error-tile");
       out.push({
@@ -896,8 +899,13 @@ async function batchTiles(page: Page, known: string[]): Promise<{ id?: string; b
       });
     }
     return out;
-  }, [known, TILE_ID_JS] as [string[], string]);
+  }, [known, knownLabels, TILE_ID_JS] as [string[], string[], string]);
 }
+
+const gridLabels = (page: Page) =>
+  page.evaluate(() => [...document.querySelectorAll("flow-grid-tile-container")].map((t) => t.getAttribute("aria-label") ?? "").filter(Boolean));
+const flaggedUnusual = (page: Page) =>
+  page.evaluate(() => [...document.querySelectorAll("flow-error-tile")].some((e) => /unusual activity/i.test((e as HTMLElement).innerText)));
 
 // Parallel batch: submits every job back to back (Flow renders them at the same time), then waits once for all of
 // them. Flow lists new tiles newest first, so the tiles read bottom-up follow the submit order, `variants` per job.
@@ -910,10 +918,34 @@ export async function runParallel(jobs: Job[]): Promise<Map<string, { files?: st
   await ensureProjectGrid(page);
   await scrollToTop(page);
   const known = await mediaIds(page);
+  const knownLabels = await gridLabels(page);
   const submitted: Job[] = [];
+  let made = 0; // tiles this batch has really produced so far
+  let stopReason = "";
   for (const job of jobs) {
+    if (stopReason) { results.set(job.id, { error: stopReason, credits: 0 }); continue; }
     try {
       await submitGeneration(page, job);
+      // Each job must put its own tile(s) in the grid before the next submit. Matching is by position, so a prompt
+      // that Flow drops without a tile (seen live: a refused prompt left no tile and no charge) would otherwise shift
+      // every later clip onto the wrong scene.
+      const n = job.params.variants ?? 1;
+      let appeared = false;
+      for (let t = 0; t < 15; t++) {
+        await pause(page, 3000);
+        if ((await batchTiles(page, known, knownLabels)).length >= made + n) { appeared = true; break; }
+      }
+      if (await flaggedUnusual(page)) {
+        stopReason = "Not submitted: Flow said \"We noticed some unusual activity\". Wait at least 30 minutes before generating again.";
+        results.set(job.id, { error: "Flow refused this generation: \"We noticed some unusual activity\". Wait at least 30 minutes; do not retry right away.", credits: 0 });
+        if (appeared) made += n;
+        continue;
+      }
+      if (!appeared) {
+        results.set(job.id, { error: "Flow made no tile for this prompt (refused before rendering, not charged). Rephrase it - usually violence or injury wording - and retake this scene.", credits: 0 });
+        continue;
+      }
+      made += n;
       results.set(job.id, { credits: job.credits });
       submitted.push(job);
       job.progress = "submitted, rendering with the rest of the batch";
@@ -925,14 +957,14 @@ export async function runParallel(jobs: Job[]): Promise<Map<string, { files?: st
     }
   }
   if (!submitted.length) return results;
-  const expected = submitted.reduce((n, j) => n + (j.params.variants ?? 1), 0);
+  const expected = made;
   const timeout = submitted.some((j) => j.params.type === "video") ? VIDEO_TIMEOUT_MS : IMAGE_TIMEOUT_MS;
   const deadline = Date.now() + timeout + submitted.length * 20_000;
   let tiles: Awaited<ReturnType<typeof batchTiles>> = [];
   let settled = "";
   for (;;) {
     await pause(page, 3000);
-    tiles = await batchTiles(page, known);
+    tiles = await batchTiles(page, known, knownLabels);
     // Only the newest `expected` tiles are this batch. Video tiles at rest are keyed by a signed URL that can change,
     // so older tiles may not match `known` and slip into the list: counting them made a 3-clip batch read "15/3
     // finished" and stop while the last clip was still rendering (live 2026-11-06, clip lost: "menu offered: Delete").
@@ -950,6 +982,12 @@ export async function runParallel(jobs: Job[]): Promise<Map<string, { files?: st
       return results;
     }
   }
+  if (tiles.length > expected) {
+    // More new tiles than this batch made: someone else used the project meanwhile. Saving by position could
+    // give a scene the wrong clip, so stop and say so.
+    for (const j of submitted) results.set(j.id, { error: `The grid shows ${tiles.length} new tiles but this batch made ${expected}; something else generated in the project meanwhile. Nothing was saved - download the clips by title (flow_download).`, credits: j.credits });
+    return results;
+  }
   const ordered = tiles.slice(0, expected).reverse(); // oldest (first submitted) first
   let k = 0;
   for (const job of submitted) {
@@ -958,7 +996,7 @@ export async function runParallel(jobs: Job[]): Promise<Map<string, { files?: st
     k += n;
     job.progress = undefined;
     if (mine.some((t) => t.error || !t.id)) {
-      const flagged = await page.evaluate(() => [...document.querySelectorAll("flow-error-tile")].some((e) => /unusual activity/i.test((e as HTMLElement).innerText)));
+      const flagged = await flaggedUnusual(page);
       results.set(job.id, { error: flagged
         ? "Flow refused this generation: \"We noticed some unusual activity\". Stop generating for a while; do not retry right away."
         : "Flow failed this generation in the batch (not charged); retake it.", credits: 0 });
