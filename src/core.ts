@@ -31,7 +31,7 @@ const sceneSchema = z.object({
     .describe("Model label as shown in Flow, e.g. 'Omni 1.2 Flash' (Flow's default video model since 2026-11-21), 'Veo 3.1 - Lite', 'Nano Banana Pro'. Images default to the newest Nano Banana (2.1 today); video omitted keeps Flow's current model."),
   aspect_ratio: z.enum(["16:9", "9:16", "1:1", "4:3", "3:4"]).optional().describe("Video supports 16:9 and 9:16 only."),
   duration: z.number().int().min(3).max(15).optional().describe("Video length in seconds. Omni 1.2 Flash: any whole second from 3 to 15. Leave it out for Veo 3.1 - Lite."),
-  resolution: z.enum(["360p", "720p"]).optional().describe("Video resolution. Omni models only."),
+  resolution: z.enum(["360p", "480p", "720p"]).optional().describe("Video resolution. Omni: 360p/720p. API providers: 480p or 720p."),
   provider: z.string().optional().describe("API-engine provider for this scene (see flow_provider list); overrides the active one."),
   profile: z.enum(["quality", "fast"]).optional().describe("API providers: quality = their slow, high-quality model (default); fast = draft."),
   max_credits: z.number().int().min(0).default(25).describe("Safety cap: the scene is skipped (nothing spent) if Flow quotes more credits than this."),
