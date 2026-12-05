@@ -310,6 +310,18 @@ server.registerTool(
 );
 
 server.registerTool(
+  "flow_provider",
+  {
+    title: "Video/image providers",
+    description:
+      "API engine: list providers (Alibaba, Yir, any in providers.json) with readiness, set the active video or image provider (takes effect on the next scene, no restart), or test one for free. A scene can also name `provider` and `profile` (quality = slow/high, fast = draft).",
+    inputSchema: shapes.provider,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  (args) => reply(core.provider(args)),
+);
+
+server.registerTool(
   "flow_voices",
   {
     title: "List Flow voices",

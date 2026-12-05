@@ -270,3 +270,6 @@ build."* Then fully quit and reopen your assistant app so it loads the new versi
 This automates Flow's web interface. It can break whenever Google changes that interface, and
 automated use may be against Google's terms of service. Use it on your own account, at your own
 risk.
+
+## Providers
+Video and image providers are swappable at any time: Alibaba Cloud (predefined), Yir (predefined, needs its API details) and any REST provider via `providers.json`. See `docs/PROVIDERS.md`.

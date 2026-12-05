@@ -25,6 +25,8 @@ import type { BatchResult, Job } from "./queue.js";
 import { extractLastFrame } from "./chain.js";
 import { moveToBin } from "./platform.js";
 import { characterLook, rememberCharacter } from "./flow.js";
+import * as registry from "./providers/registry.js";
+import type { GenRequest } from "./providers/types.js";
 
 const HOME_DIR = process.env.FLOW_MCP_HOME ?? join(homedir(), ".flow-mcp");
 const OUTPUT_ROOT = process.env.FLOW_MCP_OUTPUT ?? join(homedir(), "flow-mcp-out");
@@ -355,7 +357,41 @@ async function submitVideoWithFallback(cfg: ApiConfig, key: string, s: Job["para
 
 const BILLING_NOTE = "Alibaba API engine: billed to your cloud account, not Flow credits (credits report 0).";
 
+// Routes one scene to the provider chosen for its kind (scene `provider` > env > providers.json > Alibaba). Alibaba keeps
+// its own path below; every other provider runs through the shared Provider interface.
 export async function runGeneration(job: Job): Promise<string[]> {
+  const s = job.params;
+  const provider = registry.pick(s.type === "image" ? "image" : "video", s.provider);
+  if (provider.id === "dashscope") return runDashscope(job);
+  const kind = s.type === "image" ? "image" : "video";
+  const ready = await provider.ready(kind);
+  if (!ready.ok) throw new Error(ready.reason);
+  job.credits = 0;
+  job.note = [job.note, `${provider.label}: billed by the provider, not Flow credits (credits report 0).`].filter(Boolean).join(" · ");
+  mkdirSync(s.output_dir, { recursive: true });
+  const resolve = (ref: string) => {
+    const r = resolveRef(ref);
+    return r.url ?? r.path!;
+  };
+  const req: GenRequest = {
+    kind,
+    prompt: s.prompt,
+    model: s.model && /^[a-z0-9][a-z0-9._-]*$/.test(s.model) ? s.model : undefined,
+    profile: s.profile ?? "quality",
+    first_frame: s.first_frame ? resolve(s.first_frame) : undefined,
+    last_frame: s.last_frame ? resolve(s.last_frame) : undefined,
+    reference_images: (s.reference_images ?? []).map(resolve),
+    aspect_ratio: s.aspect_ratio,
+    duration: s.duration,
+    resolution: s.resolution,
+    variants: s.variants ?? 1,
+    output_dir: s.output_dir,
+    file_stem: s.file_stem,
+  };
+  return provider.generate(job, req);
+}
+
+export async function runDashscope(job: Job): Promise<string[]> {
   const cfg = loadConfig();
   const key = requireReady(cfg);
   const s = job.params;
@@ -487,7 +523,27 @@ async function runImageJobMessages(cfg: ApiConfig, key: string, job: Job, model:
   return files;
 }
 
-export async function runParallel(jobs: Job[]): Promise<Map<string, BatchResult>> {
+export async function runParallel(all: Job[]): Promise<Map<string, BatchResult>> {
+  // Jobs for another provider run side by side through the shared interface; Alibaba jobs keep the batch path below.
+  const other = all.filter((j) => registry.pick(j.params.type === "image" ? "image" : "video", j.params.provider).id !== "dashscope");
+  const jobs = all.filter((j) => !other.includes(j));
+  const otherDone = Promise.all(
+    other.map(async (j): Promise<[string, BatchResult]> => {
+      try {
+        const files = await runGeneration(j);
+        return [j.id, { files, credits: 0, note: j.note }];
+      } catch (err) {
+        return [j.id, { error: err instanceof Error ? err.message : String(err), credits: 0, note: j.note }];
+      }
+    }),
+  );
+  const results = await runAlibabaBatch(jobs);
+  for (const [id, r] of await otherDone) results.set(id, r);
+  return results;
+}
+
+async function runAlibabaBatch(jobs: Job[]): Promise<Map<string, BatchResult>> {
+  if (!jobs.length) return new Map();
   const cfg = loadConfig();
   const key = requireReady(cfg);
   const results = new Map<string, BatchResult>();
@@ -841,13 +897,14 @@ export async function trashAsset(name: string): Promise<{ trashed: string }> {
 // Status
 // ---------------------------------------------------------------------------
 
-export async function state(_detailed = false): Promise<{ url: string; signedIn: boolean; inProject: boolean; plan?: string; credits_remaining?: number; composer?: string; hint?: string; engine: string }> {
+export async function state(_detailed = false): Promise<{ providers?: { video: string; image: string }; url: string; signedIn: boolean; inProject: boolean; plan?: string; credits_remaining?: number; composer?: string; hint?: string; engine: string }> {
   const cfg = loadConfig();
   const key = apiKey();
   return {
     url: cfg.base_url || "(no base_url configured)",
     signedIn: Boolean(key),
     inProject: true,
+    providers: { video: registry.activeId("video"), image: registry.activeId("image") },
     plan: `Alibaba Cloud API engine - video: ${cfg.video_model || "(none)"}${cfg.t2v_model ? `, t2v: ${cfg.t2v_model}` : ""}${cfg.image_model ? `, image: ${cfg.image_model}` : ", image: (none)"}`,
     composer: cfg.video_model,
     engine: "api",
