@@ -249,6 +249,18 @@ server.registerTool(
 );
 
 server.registerTool(
+  "flow_project",
+  {
+    title: "Open or create a Flow project",
+    description:
+      "Open the Flow project with this id, or create a new project with this name when no id is given or the id no longer opens. Returns project_id (save it to reuse the project next time), url and created. Free: no credits.",
+    inputSchema: shapes.project,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  (args) => reply(patient("flow_project", core.project(args))),
+);
+
+server.registerTool(
   "flow_techniques",
   {
     title: "Film technique presets",

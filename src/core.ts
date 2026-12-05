@@ -6,7 +6,8 @@ import { assemble, localVoices, speakLocally, voiceTrack } from "./assemble.js";
 import { GEMINI_VOICES, geminiKey, saveGeminiKey, speakWithGemini } from "./gemini.js";
 import { extractLastFrame } from "./chain.js";
 import { burnCaptions, captionedName, captionSetup, previewCaptions, transcribe } from "./captions.js";
-import { characterLook, createCharacter, downloadAsset, trashAsset, editCharacter, getFlowState, listAssets, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runGeneration, runParallel } from "./flow.js";
+import { characterLook, createCharacter, openOrCreateProject, downloadAsset, trashAsset, editCharacter, getFlowState, listAssets, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runGeneration, runParallel } from "./flow.js";
+import * as apiEngine from "./api-engine.js";
 import { JobQueue, type Job } from "./queue.js";
 import { BIN, COMPUTER, IS_MAC, IS_WIN, moveToBin } from "./platform.js";
 import { TECHNIQUES, techniqueById } from "./techniques.js";
@@ -233,6 +234,10 @@ export const shapes = {
   discard: { path: z.string().min(1).describe("A saved film, still, narration or whole project folder inside the films folder, to move to this computer's bin (Mac Trash, Windows Recycle Bin).") },
   outputs: {},
   characters: {},
+  project: {
+    name: z.string().min(1).max(80).describe("Project title, e.g. the film slug 'fd-sleep'."),
+    project_id: z.string().regex(/^[0-9a-f-]{36}$/).optional().describe("Id saved from an earlier call: reuse that project when it still opens."),
+  },
   character_edit: {
     name: z.string().min(1).describe("Character to change, as listed by flow_characters."),
     rename_to: z.string().min(1).max(60).optional().describe("New name for the character (e.g. to retire an old version before creating a better one under the same name)."),
@@ -304,6 +309,7 @@ export interface Core {
   narrate(a: Args<"narrate">): Promise<unknown>;
   character(a: Args<"character">): Promise<unknown>;
   characters(): Promise<unknown>;
+  project(a: Args<"project">): Promise<unknown>;
   character_edit(a: Args<"character_edit">): Promise<unknown>;
   edit(a: Args<"edit">): Promise<unknown>;
   trash(a: Args<"trash">): Promise<unknown>;
@@ -352,14 +358,20 @@ export class LocalCore implements Core {
       if (!clip) throw new Error(`chain_previous: the previous scene (${chain_from}) produced no video, so this scene was skipped.`);
       job.params.first_frame = await extractLastFrame(clip);
     }
+    if (apiEngine.enabled()) {
+      if (job.params.continue_from) return apiEngine.runContinue(job);
+      if (job.params.agent_scenes) return apiEngine.runAgentBatch(job);
+      if (job.params.edit_asset) return apiEngine.runEdit(job);
+      return apiEngine.runGeneration(job);
+    }
     if (job.params.continue_from) return runContinue(job);
     if (job.params.agent_scenes) return runAgentBatch(job);
     if (job.params.edit_asset) return runEdit(job);
     return runGeneration(job);
-  }, (jobs) => runParallel(jobs));
+  }, (jobs) => (apiEngine.enabled() ? apiEngine.runParallel(jobs) : runParallel(jobs)));
 
   async status({ detailed }: Args<"status">) {
-    const flow = await getFlowState(detailed && !this.queue.busy);
+    const flow = apiEngine.enabled() ? await apiEngine.state(detailed && !this.queue.busy) : await getFlowState(detailed && !this.queue.busy);
     return { flow, pacing: this.queue.pausedReason, output_root: OUTPUT_ROOT, jobs: this.queue.list().map(jobView) };
   }
 
@@ -466,21 +478,23 @@ export class LocalCore implements Core {
   }
 
   async assets({ kind }: Args<"assets">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listAssets()).filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
+    const all = apiEngine.enabled() ? await apiEngine.listAssets() : await listAssets();
+    return all.filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
   }
 
   async download({ project, assets, quality }: Args<"download">) {
-    if (this.queue.busy) throw new Error(BUSY);
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
     const dir = projectDir(project);
     mkdirSync(dir, { recursive: true });
     const files: string[] = [];
     // Numbering from 1 every call overwrote clips fetched earlier - it destroyed a finished shot once. Carry on from
     // the highest clip-NN already on disk instead.
     let next = Math.max(0, ...readdirSync(dir).map((f) => Number(f.match(/^clip-(\d+)/)?.[1] ?? 0))) + 1;
+    const fetchAsset = apiEngine.enabled() ? apiEngine.downloadAsset : downloadAsset;
     for (const name of assets) {
       try {
-        files.push(...(await downloadAsset(name, join(dir, `clip-${String(next++).padStart(2, "0")}`), quality)));
+        files.push(...(await fetchAsset(name, join(dir, `clip-${String(next++).padStart(2, "0")}`), quality)));
       } catch (err) {
         throw new Error(`${err instanceof Error ? err.message : err} (downloaded so far: ${files.length})`);
       }
@@ -589,7 +603,7 @@ export class LocalCore implements Core {
     // while Flow carries on and charges for it. Re-running then spends twice, which is exactly what happened on
     // 2026-09-20. Flow's own grid is the only honest record, so ask it before starting another paid generation.
     if (!force) {
-      const recent = (await listAssets()).slice(0, 6).filter((a) => a.kind === "video");
+      const recent = (apiEngine.enabled() ? await apiEngine.listAssets() : await listAssets()).slice(0, 6).filter((a) => a.kind === "video");
       const source = from_asset.toLowerCase();
       const echo = recent.find((a) => {
         const n = a.name.toLowerCase();
@@ -630,21 +644,21 @@ export class LocalCore implements Core {
   }
 
   async trash({ name }: Args<"trash">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return trashAsset(name);
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
+    return apiEngine.enabled() ? apiEngine.trashAsset(name) : trashAsset(name);
   }
 
   async character(a: Args<"character">) {
-    if (this.queue.busy) throw new Error(BUSY);
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
     if (!a.image && !a.describe) throw new Error("Pass either `describe` (Flow draws the portrait) or `image`.");
-    const made = await createCharacter(a);
+    const made = apiEngine.enabled() ? await apiEngine.createCharacter(a) : await createCharacter(a);
     if (a.describe) rememberCharacter(a.name, a.describe);
     return { ...made, use_as: `asset:${a.name}` };
   }
 
   async character_edit({ name, change, look, rename_to }: Args<"character_edit">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    const out = await editCharacter(name, change, undefined, rename_to);
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
+    const out = apiEngine.enabled() ? await apiEngine.editCharacter(name, change, undefined, rename_to) : await editCharacter(name, change, undefined, rename_to);
     if (rename_to) name = rename_to;
     // Every scene that references the character quotes this description in its character lock, so it has to describe
     // the NEW look - "deep navy coat" left in it would argue with a portrait whose coat is now red.
@@ -653,9 +667,15 @@ export class LocalCore implements Core {
     return { ...out, use_as: `asset:${name}` };
   }
 
+  async project({ name, project_id }: Args<"project">) {
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
+    return apiEngine.enabled() ? apiEngine.openOrCreateProject(name, project_id) : openOrCreateProject(name, project_id);
+  }
+
   async characters() {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listCharacters()).map((name) => ({ name, use_as: `asset:${name}` }));
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
+    const names = apiEngine.enabled() ? await apiEngine.listCharacters() : await listCharacters();
+    return names.map((name) => ({ name, use_as: `asset:${name}` }));
   }
 
   // Panel only: deliberately NOT registered as an MCP tool, so a key typed into Flow Studio never reaches Claude.

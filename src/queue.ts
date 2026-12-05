@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { enabled as apiEnabled } from "./api-engine.js";
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
@@ -134,7 +135,8 @@ export class JobQueue {
         const group = job.params.parallel_group && this.batchRunner
           ? this.list().filter((j) => j.status === "queued" && j.params.parallel_group === job.params.parallel_group).slice(0, PARALLEL_MAX)
           : [];
-        if (this.lastFinished) {
+        // The 25-70 s pacing protects the Flow website from "unusual activity" refusals; the API has no such throttle.
+        if (this.lastFinished && !apiEnabled()) {
           const pause = group.length > 1 ? BATCH_PAUSE_MS : PAUSE_MIN_MS + Math.random() * (PAUSE_MAX_MS - PAUSE_MIN_MS);
           const remaining = this.lastFinished + pause - Date.now();
           if (remaining > 0) {
