@@ -209,3 +209,12 @@ test("missing key -> clear error, key never echoed", async () => {
     process.env.DASHSCOPE_API_KEY = saved;
   }
 });
+test("isTransient: network drops and 5xx/429 are retried while waiting, real errors are not", async () => {
+  const { isTransient } = await import("../dist/api-engine.js");
+  assert.equal(isTransient(new TypeError("fetch failed")), true);
+  assert.equal(isTransient(Object.assign(new Error("x"), { cause: { code: "ECONNRESET" } })), true);
+  assert.equal(isTransient(new Error("Alibaba API 503 on /api/v1/tasks/1: busy")), true);
+  assert.equal(isTransient(new Error("Alibaba API 429 on /api/v1/tasks/1: rate")), true);
+  assert.equal(isTransient(new Error("Alibaba API 400 on /x: img_url must be set")), false);
+  assert.equal(isTransient(new Error("Alibaba task 1 FAILED: bad input")), false);
+});
