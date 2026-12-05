@@ -8,7 +8,7 @@ export interface SceneParams {
   type: "video" | "image";
   max_credits: number;
   duration?: number;
-  resolution?: "360p" | "480p" | "720p";
+  resolution?: "360p" | "480p" | "720p" | "1080p";
   model?: string;
   // Provider id for this scene (overrides the active one) and quality profile: "quality" = slow/high model, "fast" = draft.
   provider?: string;
