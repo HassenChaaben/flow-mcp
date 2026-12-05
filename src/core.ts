@@ -516,6 +516,10 @@ export const VOICES = [
 const BUSY = "A generation is running in the Flow tab. Wait for it to finish (flow_wait), then retry.";
 
 export class LocalCore implements Core {
+  // True while any job is queued or running: such a process must keep the port (see /api/handover).
+  busy(): boolean {
+    return this.queue.list().some((j) => j.status === "queued" || j.status === "running");
+  }
   private queue: JobQueue = new JobQueue(async (job) => {
     const { chain_from, reference_from } = job.params;
     if (reference_from) {

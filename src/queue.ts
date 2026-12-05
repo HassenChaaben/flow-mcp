@@ -57,6 +57,9 @@ export interface Job {
   error?: string;
   // Scene numbers a batch still could not make after all its own retries; flow_retry redoes just these.
   failed_scenes?: number[];
+  // API engine: provider task ids already submitted for this job, by output label. A retry polls these again instead of
+  // paying for a new generation when only the connection failed while waiting.
+  api_tasks?: Record<string, string>;
   createdAt: string;
   finishedAt?: string;
 }

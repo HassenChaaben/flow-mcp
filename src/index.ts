@@ -6,23 +6,99 @@ import { LocalCore, shapes, type Core } from "./core.js";
 import { PLAYBOOK } from "./playbook.js";
 import { playbookSection } from "./lean.js";
 import { RemoteCore } from "./remote.js";
-import { PORT, startServer } from "./server.js";
+import { readFileSync } from "node:fs";
+import { IS_PROD, rename, SERVICE, STUDIO_TITLE } from "./profile.js";
+import { PORT, startServer, TOKEN_FILE, VERSION } from "./server.js";
 
+// One process per product owns the port, the queue and the engine; the others forward to it. That choice used to be
+// made once at start-up, so a client kept forwarding to a dead owner ("fetch failed") and a newer build kept talking to
+// an older owner. Now a client takes the port over when the owner is gone, and a newer build asks an idle older owner
+// to hand it over.
 const local = new LocalCore();
-const role = await startServer(local);
-const core: Core = role === "client" ? new RemoteCore() : local;
+const onHandover = async () => {
+  if (local.busy()) return false;
+  role = "client";
+  active = new RemoteCore();
+  return true;
+};
+let role = await startServer(local, { onHandover });
+let active: Core = role === "client" ? new RemoteCore() : local;
+let ownerNote: string | undefined;
 const studio = role === "none" ? undefined : `http://127.0.0.1:${PORT}`;
 
-const server = new McpServer({ name: "flow-mcp", version: "0.2.0" });
+async function health(): Promise<{ name?: string; version?: string; pid?: number } | null> {
+  return fetch(`http://127.0.0.1:${PORT}/api/health`, { signal: AbortSignal.timeout(3000) }).then((r) => r.json(), () => null);
+}
+
+async function takeOver(): Promise<boolean> {
+  const r = await startServer(local, { onHandover });
+  if (r !== "owner") return false;
+  role = "owner";
+  active = local;
+  ownerNote = undefined;
+  return true;
+}
+
+if (role === "client") {
+  const other = await health();
+  if (other && !other.version) ownerNote = `Port ${PORT} is served by an older ${SERVICE} build (pid ${other.pid ?? "unknown"}) that cannot hand over. Close the app that started it, then restart this one.`;
+  else if (other?.version && Number(other.version) < Number(VERSION)) {
+    const token = (() => {
+      try {
+        return readFileSync(TOKEN_FILE, "utf8").trim();
+      } catch {
+        return "";
+      }
+    })();
+    const asked = await fetch(`http://127.0.0.1:${PORT}/api/handover`, { method: "POST", headers: { "x-flow-token": token }, signal: AbortSignal.timeout(5000) }).then(
+      (r) => r.ok,
+      () => false,
+    );
+    if (asked) {
+      await new Promise((r) => setTimeout(r, 300));
+      if (!(await takeOver())) ownerNote = `The older ${SERVICE} owner released port ${PORT} but this process could not take it.`;
+    } else ownerNote = `An older ${SERVICE} build owns port ${PORT} and is busy; it will be replaced when its jobs finish.`;
+  }
+}
+
+const isConnectionError = (err: unknown) => {
+  const e = err as { message?: string; cause?: { code?: string } };
+  return /fetch failed|ECONNREFUSED|ECONNRESET/i.test(e?.message ?? "") || ["ECONNREFUSED", "ECONNRESET"].includes(e?.cause?.code ?? "");
+};
+
+// Every tool calls `core`; it forwards to whichever core is active and fails over when the owner disappeared.
+const core: Core = new Proxy({} as Core, {
+  get(_t, prop) {
+    const pick = (c: Core) => (c as unknown as Record<string | symbol, unknown>)[prop];
+    if (typeof pick(active) !== "function") return pick(active);
+    return async (...args: unknown[]) => {
+      const fn = pick(active) as (...a: unknown[]) => Promise<unknown>;
+      try {
+        return await fn.apply(active, args);
+      } catch (err) {
+        if (role === "client" && isConnectionError(err) && (await takeOver())) return (pick(local) as (...a: unknown[]) => Promise<unknown>).apply(local, args);
+        throw err;
+      }
+    };
+  },
+});
+
+const server = new McpServer({ name: SERVICE, version: "0.3.0" });
+// Tool names and texts are written as flow_*; the prod-studio profile serves them as studio_* (see profile.ts).
+{
+  const register = server.registerTool.bind(server) as (...a: unknown[]) => unknown;
+  (server as unknown as { registerTool: unknown }).registerTool = (name: string, cfg: { title?: string; description?: string }, cb: unknown) =>
+    register(rename(name), { ...cfg, title: cfg.title && (IS_PROD ? cfg.title.replace(/\bFlow\b/g, "Studio") : cfg.title), description: cfg.description && rename(cfg.description) }, cb);
+}
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 const reply = async (work: Promise<unknown>, extra: object = {}): Promise<ToolResult> => {
   try {
     const data = await work;
-    const body = Array.isArray(data) ? data : { ...(data as object), ...extra };
-    return { content: [{ type: "text", text: JSON.stringify(body) }] };
+    const body = Array.isArray(data) ? data : { ...(data as object), ...extra, ...(ownerNote ? { owner_note: ownerNote } : {}) };
+    return { content: [{ type: "text", text: rename(JSON.stringify(body)) }] };
   } catch (err) {
-    return { content: [{ type: "text", text: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }) }], isError: true };
+    return { content: [{ type: "text", text: rename(JSON.stringify({ error: err instanceof Error ? err.message : String(err) })) }], isError: true };
   }
 };
 
@@ -379,5 +455,20 @@ server.registerTool(
   },
   (args) => reply(patient("flow_presenter", core.presenter(args))),
 );
+
+if (IS_PROD)
+  server.registerTool(
+    "flow_open_studio",
+    {
+      title: "Start the Studio panel",
+      description: `Make sure the ${STUDIO_TITLE} panel is running on this computer and return its link. Call it once all the user's inputs are collected, before the first generation, and give the user the link: they can follow every job there.`,
+      inputSchema: {},
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async () => {
+      const ok = (await health())?.name === SERVICE || (await takeOver());
+      return reply(Promise.resolve(ok ? { studio: `http://127.0.0.1:${PORT}`, role, running: true } : { running: false, error: `Port ${PORT} is used by another program. Set PROD_STUDIO_PORT to a free port.` }));
+    },
+  );
 
 await server.connect(new StdioServerTransport());

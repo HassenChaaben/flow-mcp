@@ -8,14 +8,16 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "login": "node dist/login.js",
-    "studio": "node dist/studio.js"
+    "studio": "node dist/studio.js",
+    "prod-studio": "node dist/prod-studio.js --studio"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "module",
   "bin": {
-    "flow-mcp": "dist/index.js"
+    "flow-mcp": "dist/index.js",
+    "prod-studio": "dist/prod-studio.js"
   },
   "dependencies": {
     "@huggingface/transformers": "^3.8.1",

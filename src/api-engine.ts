@@ -266,10 +266,35 @@ function outputUrls(output: NonNullable<ApiBody["output"]>): string[] {
   return urls;
 }
 
+// A dropped connection or a provider hiccup while WAITING is not a failed generation: the task keeps running (and is
+// billed) at the provider. Seen live: three paid clips lost to one "fetch failed". Waiting retries these until the deadline.
+export function isTransient(err: unknown): boolean {
+  const e = err as { name?: string; message?: string; cause?: { code?: string } };
+  const msg = e?.message ?? "";
+  return (
+    /fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|network/i.test(msg) ||
+    e?.name === "TimeoutError" ||
+    e?.name === "AbortError" ||
+    /Alibaba API (429|5\d\d) /.test(msg) ||
+    ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"].includes(e?.cause?.code ?? "")
+  );
+}
+
 async function pollTask(cfg: ApiConfig, key: string, taskId: string, job: Job | undefined, label: string): Promise<NonNullable<ApiBody["output"]>> {
   const deadline = Date.now() + cfg.task_timeout_minutes * 60_000;
+  let misses = 0;
   for (;;) {
-    const body = await apiFetch(cfg, key, `/api/v1/tasks/${taskId}`);
+    let body: ApiBody;
+    try {
+      body = await apiFetch(cfg, key, `/api/v1/tasks/${taskId}`);
+      misses = 0;
+    } catch (err) {
+      if (!isTransient(err) || Date.now() > deadline) throw new Error(`${err instanceof Error ? err.message : String(err)} (task ${taskId} may still finish: flow_retry resumes it without paying again)`);
+      misses++;
+      if (job) job.progress = `${label}: connection lost, retrying (${misses}) - task ${taskId.slice(0, 8)} keeps running`;
+      await new Promise((r) => setTimeout(r, Math.min(30, 2 ** misses) * 1000));
+      continue;
+    }
     const out = body.output ?? {};
     const status = (out.task_status ?? "").toUpperCase();
     if (job) job.progress = `${label}: ${status || "SUBMITTED"} (task ${taskId.slice(0, 8)})`;
@@ -434,7 +459,9 @@ async function runVideoJob(cfg: ApiConfig, key: string, job: Job): Promise<strin
   const files: string[] = [];
   for (let v = 0; v < variants; v++) {
     const label = variants > 1 ? `${s.file_stem}-v${v + 1}` : s.file_stem;
-    const sub = await submitVideoWithFallback(cfg, key, s, model, refs);
+    const known = job.api_tasks?.[label];
+    const sub = known ? { taskId: known, output: undefined, note: "resumed the task already submitted (no new charge)" } : await submitVideoWithFallback(cfg, key, s, model, refs);
+    if (sub.taskId) job.api_tasks = { ...job.api_tasks, [label]: sub.taskId };
     if (sub.note) job.note = [job.note, sub.note].filter(Boolean).join(" · ");
     const output = sub.taskId ? await pollTask(cfg, key, sub.taskId, job, `scene ${s.file_stem}${variants > 1 ? ` v${v + 1}` : ""}`) : sub.output;
     const urls = outputUrls(output ?? {});
