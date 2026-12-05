@@ -10,6 +10,9 @@ import { burnCaptions, captionedName, captionSetup, previewCaptions, transcribe 
 import { presenter } from "./presenter.js";
 import { characterLook, createCharacter, createProject, downloadAsset, downloadCollection, trashAsset, editCharacter, getFlowState, listAssets, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration } from "./flow.js";
 import { JobQueue, type Job } from "./queue.js";
+import { JobDiff, jobView, summarize } from "./lean.js";
+
+export { jobView };
 import { BIN, COMPUTER, moveToBin } from "./platform.js";
 import { TECHNIQUES, techniqueById } from "./techniques.js";
 
@@ -120,7 +123,12 @@ const captionFields = {
 };
 
 export const shapes = {
-  status: { detailed: z.boolean().default(true).describe("false skips the plan/credits readout, which briefly opens Flow's account panel.") },
+  status: {
+    detailed: z.boolean().default(true).describe("false skips the plan/credits readout, which briefly opens Flow's account panel."),
+    playbook: z.enum(["workflow", "models", "prompt_rules", "story", "continuity", "all"]).optional().describe("Return that part of the prompt playbook. Omit for a short hint: read workflow once, the rest when planning scenes."),
+    detail: z.boolean().default(false).describe("Full job view with prompt text. Default is compact."),
+    all: z.boolean().default(false).describe("List every job, not only those that changed since your last call."),
+  },
   generate: {
     project: z.string().min(1).describe("Folder name for the downloaded clips, e.g. 'HotelPromo'."),
     scenes: z.array(sceneSchema).min(1).max(100),
@@ -128,6 +136,9 @@ export const shapes = {
   wait: {
     job_ids: z.array(z.string()).optional().describe("Job ids from a queued call, or the task_id of a call that answered still_working. Default: every queued job."),
     timeout_seconds: z.number().int().min(5).max(900).default(40).describe("An MCP call returns after at most 40 s whatever this says, so call again until finished is true."),
+    detail: z.boolean().default(false).describe("Full job view with prompt text. Default is compact."),
+    all: z.boolean().default(false).describe("List every watched job, not only those that changed since your last call."),
+    return_on_change: z.boolean().default(false).describe("Return as soon as any watched job changes instead of waiting for all to finish."),
   },
   cancel: { job_id: z.string() },
   retry: { job_ids: z.array(z.string()).optional().describe("Jobs to re-queue. Default: every failed job.") },
@@ -427,20 +438,6 @@ export const shapes = {
 
 type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K]>>;
 
-export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes }: Job) => ({
-  id,
-  status,
-  project: params.output_dir,
-  scene: params.file_stem,
-  prompt: params.prompt,
-  attempts,
-  credits,
-  progress,
-  files,
-  note,
-  error,
-  failed_scenes,
-});
 
 // One implementation runs in whichever process owns the Flow tab; the other process talks to it over HTTP (remote.ts).
 export interface Core {
@@ -524,9 +521,19 @@ export class LocalCore implements Core {
     return runGeneration(job);
   });
 
-  async status({ detailed }: Args<"status">) {
+  // What the caller was last shown, so polls return only jobs that moved. Per process: after a restart the first call lists all.
+  private diff = new JobDiff();
+
+  async status({ detailed, detail, all }: Args<"status">) {
     const flow = await getFlowState(detailed && !this.queue.busy);
-    return { flow, pacing: this.queue.pausedReason, output_root: OUTPUT_ROOT, jobs: this.queue.list().map(jobView) };
+    const jobs = this.queue.list();
+    return {
+      flow,
+      pacing: this.queue.pausedReason,
+      output_root: OUTPUT_ROOT,
+      summary: summarize(jobs, null),
+      jobs: this.diff.pick(jobs, all).map((j) => jobView(j, detail)),
+    };
   }
 
   async generate({ project, scenes }: Args<"generate">) {
@@ -582,20 +589,22 @@ export class LocalCore implements Core {
         }),
       );
     }
-    return { output_dir, jobs: jobs.map(jobView) };
+    return { output_dir, jobs: jobs.map((j) => jobView(j)) };
   }
 
-  async wait({ job_ids, timeout_seconds }: Args<"wait">) {
+  async wait({ job_ids, timeout_seconds, detail, all, return_on_change }: Args<"wait">) {
     const pick = () => (job_ids ? job_ids.map((id) => this.queue.get(id)).filter((j): j is Job => Boolean(j)) : this.queue.list());
+    const active = (js: Job[]) => js.some((j) => j.status === "queued" || j.status === "running");
     const deadline = Date.now() + timeout_seconds * 1000;
-    while (Date.now() < deadline && pick().some((j) => j.status === "queued" || j.status === "running")) {
-      await new Promise((r) => setTimeout(r, 3000));
+    // One-second tick (was three): an in-process fingerprint compare costs nothing, and a finished clip is reported at once.
+    while (Date.now() < deadline && active(pick()) && !(return_on_change && this.diff.changed(pick()))) {
+      await new Promise((r) => setTimeout(r, 1000));
     }
     const jobs = pick();
     return {
-      finished: jobs.every((j) => j.status !== "queued" && j.status !== "running"),
-      pacing: this.queue.pausedReason,
-      jobs: jobs.map(jobView),
+      finished: !active(jobs),
+      summary: summarize(jobs, this.queue.pausedReason),
+      jobs: this.diff.pick(jobs, all).map((j) => jobView(j, detail)),
     };
   }
 
@@ -634,7 +643,7 @@ export class LocalCore implements Core {
       if (again) jobs.push(again);
     }
     if (!jobs.length) throw new Error("Nothing to retry: no failed jobs, and no batch with failed images.");
-    return { jobs: jobs.map(jobView) };
+    return { jobs: jobs.map((j) => jobView(j)) };
   }
 
   async assets({ kind }: Args<"assets">) {
