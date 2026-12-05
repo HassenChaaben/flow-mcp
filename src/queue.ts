@@ -10,6 +10,9 @@ export interface SceneParams {
   duration?: number;
   resolution?: "360p" | "720p";
   model?: string;
+  // Provider id for this scene (overrides the active one) and quality profile: "quality" = slow/high model, "fast" = draft.
+  provider?: string;
+  profile?: "quality" | "fast";
   aspect_ratio?: "16:9" | "9:16" | "1:1" | "4:3" | "3:4";
   variants?: number;
   first_frame?: string;

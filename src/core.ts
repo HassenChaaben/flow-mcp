@@ -32,6 +32,8 @@ const sceneSchema = z.object({
   aspect_ratio: z.enum(["16:9", "9:16", "1:1", "4:3", "3:4"]).optional().describe("Video supports 16:9 and 9:16 only."),
   duration: z.number().int().min(3).max(15).optional().describe("Video length in seconds. Omni 1.2 Flash: any whole second from 3 to 15. Leave it out for Veo 3.1 - Lite."),
   resolution: z.enum(["360p", "720p"]).optional().describe("Video resolution. Omni models only."),
+  provider: z.string().optional().describe("API-engine provider for this scene (see flow_provider list); overrides the active one."),
+  profile: z.enum(["quality", "fast"]).optional().describe("API providers: quality = their slow, high-quality model (default); fast = draft."),
   max_credits: z.number().int().min(0).default(25).describe("Safety cap: the scene is skipped (nothing spent) if Flow quotes more credits than this."),
   variants: z.number().int().min(1).max(4).optional().describe("Outputs per prompt (each one spends credits). Default 1."),
   first_frame: z
@@ -309,6 +311,11 @@ export const shapes = {
     project: z.string().optional().describe("Films folder to save into. Default: the video's own folder when it is already in the films folder, otherwise 'Captions'."),
   },
   caption_setup: {},
+  provider: {
+    action: z.enum(["list", "set", "test"]).default("list").describe("list: providers and readiness. set: make `id` the active provider for `kind`. test: readiness check of `id`, 0 credits."),
+    kind: z.enum(["video", "image"]).optional(),
+    id: z.string().optional(),
+  },
   agent: {
     project: z.string().min(1).describe("Folder name for the downloaded images."),
     scenes: z.array(z.string().min(1)).min(1).max(50).describe("One image description per scene, in order."),
@@ -455,6 +462,7 @@ type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K
 
 // One implementation runs in whichever process owns the Flow tab; the other process talks to it over HTTP (remote.ts).
 export interface Core {
+  provider(a: Args<"provider">): Promise<unknown>;
   status(a: Args<"status">): Promise<unknown>;
   generate(a: Args<"generate">): Promise<unknown>;
   wait(a: Args<"wait">): Promise<unknown>;
@@ -877,6 +885,7 @@ export class LocalCore implements Core {
 
   voices = voicesHere;
   narrate = narrateHere;
+  provider = providerHere;
 
   async techniques({ category }: Args<"techniques">) {
     return TECHNIQUES.filter((t) => !category || t.category === category);
@@ -889,6 +898,21 @@ export async function voicesHere() {
   // The panel words itself from these, so a PC never reads "this Mac".
   const place = { computer: COMPUTER, bin: BIN, platform: process.platform };
   return { kokoro: KOKORO_VOICES, kokoro_ready: kokoroReady(), kokoro_mb: KOKORO_MB, gemini: GEMINI_VOICES, gemini_ready: Boolean(geminiKey()), place };
+}
+
+// Provider switching never touches Flow or its queue, so it runs in the caller, like narration.
+export async function providerHere({ action, kind, id }: Args<"provider">) {
+  const registry = await import("./providers/registry.js");
+  if (action === "set") {
+    if (!kind || !id) throw new Error("set needs kind (video|image) and id.");
+    await registry.setActive(kind, id);
+  }
+  if (action === "test") {
+    if (!id) throw new Error("test needs id.");
+    const p = registry.get(id);
+    return { id, label: p.label, video: p.kinds.includes("video") ? await p.ready("video") : "n/a", image: p.kinds.includes("image") ? await p.ready("image") : "n/a" };
+  }
+  return registry.describe();
 }
 
 export async function narrateHere({ project, text, voice, engine, speed, style }: Args<"narrate">) {
