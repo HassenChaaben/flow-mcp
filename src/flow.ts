@@ -312,7 +312,19 @@ async function openSettings(page: Page): Promise<void> {
 async function pickRadio(page: Page, name: string | RegExp): Promise<void> {
   const radio = page.getByRole("radio", { name, exact: typeof name === "string" }).first();
   if (!(await radio.isVisible().catch(() => false))) {
-    throw new Error(`Flow has no "${name}" option for the current mode/model.`);
+    // List what the settings popover does offer, so a new control (e.g. Omni 1.2's duration) can be supported.
+    const seen = await page.evaluate(() => {
+      const out: string[] = [];
+      document.querySelectorAll('[role=radio],[role=slider],[role=spinbutton],[role=combobox],input[type=range],input[type=number],[role=tab]').forEach((e) => {
+        const el = e as HTMLElement;
+        if (!el.offsetParent) return;
+        const label = el.getAttribute("aria-label") || el.innerText || (el as HTMLInputElement).value || "";
+        out.push(`${el.getAttribute("role") || el.tagName.toLowerCase()}:${label.replace(/\s+/g, " ").trim().slice(0, 40)}` +
+          (el.getAttribute("aria-valuenow") ? `=${el.getAttribute("aria-valuenow")}[${el.getAttribute("aria-valuemin")}-${el.getAttribute("aria-valuemax")}]` : ""));
+      });
+      return out;
+    }).catch(() => [] as string[]);
+    throw new Error(`Flow has no "${name}" option for the current mode/model. Controls shown: ${seen.join(" | ")}`);
   }
   if (!(await radio.isChecked())) {
     await radio.click();
@@ -362,6 +374,24 @@ async function pickModel(page: Page, model: string): Promise<void> {
   await pause(page, 700);
 }
 
+// Omni 1.1 and Veo show the length as radios ("4s", "8s"); Omni 1.2 Flash (Nov 2026) shows a "Length" slider,
+// min 0 max 12, value = seconds - 3 (3-15 s), labelled "Length <n> Sec" (measured live 2026-11-23).
+async function pickDuration(page: Page, seconds: number): Promise<void> {
+  const radio = page.getByRole("radio", { name: `${seconds}s`, exact: true }).first();
+  if (await radio.isVisible().catch(() => false)) return pickRadio(page, `${seconds}s`);
+  const slider = page.locator('input[type="range"][aria-label="Length"]').first();
+  if (!(await slider.isVisible().catch(() => false))) return pickRadio(page, `${seconds}s`); // throws with the controls list
+  const min = Number((await slider.getAttribute("min")) ?? 0);
+  const max = Number((await slider.getAttribute("max")) ?? 12);
+  const value = seconds - 3;
+  if (value < min || value > max) throw new Error(`Flow's Length slider offers ${min + 3}-${max + 3} s here, not ${seconds} s.`);
+  await slider.fill(String(value));
+  await pause(page, 500);
+  const shown = await slider.evaluate((el) => (el.closest("mat-slider")?.parentElement as HTMLElement | null)?.innerText ?? "");
+  const m = /(\d+)\s*Sec/i.exec(shown);
+  if (m && Number(m[1]) !== seconds) throw new Error(`Flow's Length slider shows ${m[1]} s after asking for ${seconds} s.`);
+}
+
 // Applies the scene settings and returns the credit cost Flow quotes for them.
 async function applySettings(page: Page, job: Job): Promise<number> {
   const s = job.params;
@@ -372,11 +402,14 @@ async function applySettings(page: Page, job: Job): Promise<number> {
   if (s.aspect_ratio) await pickRadio(page, s.aspect_ratio);
   const model = s.type === "image" && LEGACY_IMAGE_MODEL.test(s.model ?? "") ? LATEST_IMAGE_MODEL : s.model;
   if (model) await pickModel(page, model);
+  // pickModel presses Escape when nothing needs changing, which also closes the settings popover (2026-11-23):
+  // reopen it so the resolution/duration/variant radios are reachable again.
+  await openSettings(page);
   if (s.type === "video" && s.resolution) await pickRadio(page, new RegExp(`^${s.resolution}`));
-  if (s.type === "video" && s.duration) await pickRadio(page, `${s.duration}s`);
+  if (s.type === "video" && s.duration) await pickDuration(page, s.duration);
   await pickRadio(page, `x${s.variants ?? 1}`);
   await pause(page, 600);
-  const costText = await page.getByRole("link", { name: /credits?$/ }).innerText();
+  const costText = await page.getByRole("link", { name: /^\s*\d+\s+credits?\s*$/ }).innerText();
   const cost = Number(costText.match(/\d+/)?.[0] ?? NaN);
   await page.keyboard.press("Escape");
   await pause(page, 400);
@@ -2078,4 +2111,37 @@ export async function runAgentBatch(job: Job): Promise<string[]> {
 
   if (balance !== undefined && left !== undefined) job.credits = balance - left;
   return files;
+}
+
+// Opens the film's own Flow project, or makes a new one, so nobody has to do it by hand in Chrome. A project id that
+// still opens is reused; otherwise Flow's home page "New project" button makes one and its id is read from the address.
+// The title is set when Flow shows an editable project name; if it does not, the result says so and the id still works.
+export async function openOrCreateProject(name: string, projectId?: string): Promise<{ project_id: string; url: string; created: boolean; renamed: boolean; note?: string }> {
+  const page = await getFlowPage();
+  const PROJECT = /\/project\/([0-9a-f-]{36})/;
+  const root = page.url().replace(/[?#].*$/, "").replace(/\/project\/.*$/, "").replace(/\/+$/, "");
+  if (projectId) {
+    if (page.url().match(PROJECT)?.[1] === projectId) return { project_id: projectId, url: page.url(), created: false, renamed: false };
+    await page.goto(inEnglish(`${root}/project/${projectId}`), { waitUntil: "domcontentloaded" });
+    await pause(page, 2500);
+    if (page.url().match(PROJECT)?.[1] === projectId) {
+      await ensureProjectGrid(page).catch(() => {});
+      return { project_id: projectId, url: page.url(), created: false, renamed: false };
+    }
+  }
+  await page.goto(inEnglish(root), { waitUntil: "domcontentloaded" });
+  const button = page.getByRole("button", { name: /new project/i }).first();
+  await button.waitFor({ state: "visible", timeout: 20_000 });
+  await button.click({ timeout: 10_000 });
+  await page.waitForURL((u) => PROJECT.test(u.pathname), { timeout: 45_000 });
+  const id = page.url().match(PROJECT)![1];
+  let renamed = false;
+  const title = page.getByRole("textbox", { name: /project (name|title)/i }).first();
+  if (await title.isVisible().catch(() => false)) {
+    await title.fill(name).catch(() => {});
+    await title.press("Enter").catch(() => {});
+    renamed = true;
+  }
+  await ensureProjectGrid(page).catch(() => {});
+  return { project_id: id, url: page.url(), created: true, renamed, ...(renamed ? {} : { note: `Flow showed no editable title: the project works, rename it to "${name}" in Flow if you like.` }) };
 }
