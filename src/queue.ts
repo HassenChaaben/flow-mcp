@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { enabled as apiEnabled } from "./api-engine.js";
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
@@ -37,6 +38,8 @@ export interface SceneParams {
   download_quality?: "original" | "upscaled";
   output_dir: string;
   file_stem: string;
+  // Jobs with the same parallel_group are submitted to Flow back to back and collected together.
+  parallel_group?: string;
 }
 
 export interface Job {
@@ -56,11 +59,16 @@ export interface Job {
 }
 
 export type JobRunner = (job: Job) => Promise<string[]>;
+export type BatchResult = { files?: string[]; error?: string; credits?: number; note?: string };
+export type BatchRunner = (jobs: Job[]) => Promise<Map<string, BatchResult>>;
 
 // Flow is driven like a careful person would: one generation at a time, with a
 // randomised pause between them.
 const PAUSE_MIN_MS = Number(process.env.FLOW_MCP_PAUSE_MIN_S ?? 25) * 1000;
 const PAUSE_MAX_MS = Number(process.env.FLOW_MCP_PAUSE_MAX_S ?? 70) * 1000;
+// Parallel batches: how many generations are in flight at once, and the pause between two batches.
+const PARALLEL_MAX = Math.max(1, Number(process.env.FLOW_MCP_PARALLEL_MAX ?? 3));
+const BATCH_PAUSE_MS = Number(process.env.FLOW_MCP_BATCH_PAUSE_S ?? 25) * 1000;
 
 export class JobQueue {
   private jobs = new Map<string, Job>();
@@ -68,7 +76,7 @@ export class JobQueue {
   private lastFinished = 0;
   pausedReason: string | null = null;
 
-  constructor(private runner: JobRunner) {}
+  constructor(private runner: JobRunner, private batchRunner?: BatchRunner) {}
 
   add(params: SceneParams): Job {
     const job: Job = {
@@ -120,12 +128,19 @@ export class JobQueue {
   private async work(): Promise<void> {
     if (this.working) return;
     this.working = true;
+    // Let the caller finish queueing the whole call first: add() runs work() for the first scene immediately, and a
+    // parallel group read at that moment held only that scene (scene 1 always ran alone, live test 2026-11-05).
+    await new Promise((r) => setTimeout(r, 0));
     try {
       for (;;) {
         const job = this.list().find((j) => j.status === "queued");
         if (!job) return;
-        if (this.lastFinished) {
-          const pause = PAUSE_MIN_MS + Math.random() * (PAUSE_MAX_MS - PAUSE_MIN_MS);
+        const group = job.params.parallel_group && this.batchRunner
+          ? this.list().filter((j) => j.status === "queued" && j.params.parallel_group === job.params.parallel_group).slice(0, PARALLEL_MAX)
+          : [];
+        // The 25-70 s pacing protects the Flow website from "unusual activity" refusals; the API has no such throttle.
+        if (this.lastFinished && !apiEnabled()) {
+          const pause = group.length > 1 ? BATCH_PAUSE_MS : PAUSE_MIN_MS + Math.random() * (PAUSE_MAX_MS - PAUSE_MIN_MS);
           const remaining = this.lastFinished + pause - Date.now();
           if (remaining > 0) {
             this.pausedReason = `pacing: next generation in ${Math.ceil(remaining / 1000)}s`;
@@ -134,6 +149,11 @@ export class JobQueue {
           }
         }
         if (job.status !== "queued") continue;
+        if (group.length > 1) {
+          await this.runBatch(group.filter((j) => j.status === "queued"));
+          this.lastFinished = Date.now();
+          continue;
+        }
         job.status = "running";
         job.attempts++;
         try {
@@ -152,6 +172,34 @@ export class JobQueue {
       }
     } finally {
       this.working = false;
+    }
+  }
+
+  private async runBatch(jobs: Job[]): Promise<void> {
+    for (const j of jobs) {
+      j.status = "running";
+      j.attempts++;
+    }
+    let results: Map<string, BatchResult>;
+    try {
+      results = await this.batchRunner!(jobs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      results = new Map(jobs.map((j) => [j.id, { error: msg }]));
+    }
+    for (const j of jobs) {
+      const r = results.get(j.id) ?? { error: "no result from the parallel batch" };
+      if (r.credits !== undefined) j.credits = r.credits;
+      if (r.note) j.note = [j.note, r.note].filter(Boolean).join(" · ");
+      if (r.files && !r.error) {
+        j.files = r.files;
+        j.status = "done";
+        j.error = undefined;
+      } else {
+        j.error = r.error;
+        j.status = "failed";
+      }
+      j.finishedAt = new Date().toISOString();
     }
   }
 }

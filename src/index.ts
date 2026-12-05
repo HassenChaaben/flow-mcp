@@ -4,6 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { LocalCore, shapes, type Core } from "./core.js";
 import { PLAYBOOK } from "./playbook.js";
+import { playbookSection } from "./lean.js";
 import { RemoteCore } from "./remote.js";
 import { PORT, startServer } from "./server.js";
 
@@ -19,9 +20,9 @@ const reply = async (work: Promise<unknown>, extra: object = {}): Promise<ToolRe
   try {
     const data = await work;
     const body = Array.isArray(data) ? data : { ...(data as object), ...extra };
-    return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
+    return { content: [{ type: "text", text: JSON.stringify(body) }] };
   } catch (err) {
-    return { content: [{ type: "text", text: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }, null, 2) }], isError: true };
+    return { content: [{ type: "text", text: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }) }], isError: true };
   }
 };
 
@@ -61,7 +62,8 @@ const patient = async (tool: string, work: Promise<unknown>): Promise<unknown> =
 };
 
 // Task ids are answered from here, queued job ids by the queue; either way the call comes back inside the app's limit.
-async function waitFor({ job_ids, timeout_seconds }: { job_ids?: string[]; timeout_seconds: number }): Promise<unknown> {
+type WaitArgs = { job_ids?: string[]; timeout_seconds: number; detail: boolean; all: boolean; return_on_change: boolean };
+async function waitFor({ job_ids, timeout_seconds, detail, all, return_on_change }: WaitArgs): Promise<unknown> {
   const deadline = Date.now() + Math.min(timeout_seconds * 1000, WAIT_MS);
   const isTask = (id: string) => tasks.has(id) || id.startsWith("task-");
   const mine = (job_ids ?? []).filter(isTask);
@@ -80,7 +82,7 @@ async function waitFor({ job_ids, timeout_seconds }: { job_ids?: string[]; timeo
   const tasksFinished = done.every((t) => t.status !== "running");
   if (mine.length && !jobs?.length) return { finished: tasksFinished, tasks: done };
   const left = Math.max(5, Math.floor((deadline - Date.now()) / 1000));
-  const queued = (await core.wait({ job_ids: jobs, timeout_seconds: left })) as { finished: boolean };
+  const queued = (await core.wait({ job_ids: jobs, timeout_seconds: left, detail, all, return_on_change })) as { finished: boolean };
   return mine.length ? { ...queued, finished: queued.finished && tasksFinished, tasks: done } : queued;
 }
 
@@ -89,11 +91,11 @@ server.registerTool(
   {
     title: "Flow status",
     description:
-      "Check the Flow Chrome session (signed in, project open, plan, credits left) and the generation queue. Call this first; it says what the user must fix before generating, and returns the prompt playbook.",
+      "Check the Flow Chrome session (signed in, project open, plan, credits left) and the generation queue. Call this first; it says what the user must fix before generating. Lists only jobs changed since your last call (all: true for every job; detail: true adds prompt text). Pass playbook to read the prompt guidance.",
     inputSchema: shapes.status,
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
-  (args) => reply(core.status(args), { studio, playbook: PLAYBOOK, ...(tasks.size ? { slow_calls: [...tasks.values()].map(({ result, ...t }) => t) } : {}) }),
+  (args) => reply(core.status(args), { studio, ...playbookSection(PLAYBOOK, args.playbook), ...(tasks.size ? { slow_calls: [...tasks.values()].map(({ result, ...t }) => t) } : {}) }),
 );
 
 server.registerTool(
@@ -206,7 +208,7 @@ server.registerTool(
   {
     title: "Continue a clip, keeping a character attached",
     description:
-      "Start a new clip from the last frame of one already in the project, for a continuous take across a cut. It saves the source clip's real final frame, animates it through Flow's agent mode, and downloads the result. mode 'exact' (default) gives an invisible join - the clip opens on the actual last frame - but attached characters are ignored, so the likeness must come from that frame; mode 'likeness' keeps a character or your avatar locked at the cost of an only-approximate opening frame. Flow cannot do both at once. Agent mode shows no credit quote beforehand, so ask the user before calling. Queued like a generation; use flow_wait for the file.",
+      "Start a new clip from the last frame of a clip already in the project (continuous take). mode 'exact' (default): invisible join, attached characters ignored. mode 'likeness': character locked, opening frame approximate. No credit quote is shown, so ask the user before calling. Queued; use flow_wait.",
     inputSchema: shapes.continue_shot,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
@@ -269,6 +271,18 @@ server.registerTool(
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
   () => reply(patient("flow_characters", core.characters())),
+);
+
+server.registerTool(
+  "flow_project",
+  {
+    title: "Open or create a Flow project",
+    description:
+      "Open the Flow project with this id, or create a new project with this name when no id is given or the id no longer opens. Returns project_id (save it to reuse the project next time), url and created. Free: no credits.",
+    inputSchema: shapes.project,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  (args) => reply(patient("flow_project", core.project(args))),
 );
 
 server.registerTool(
@@ -335,7 +349,7 @@ server.registerTool(
   {
     title: "Add captions to a video",
     description:
-      "Burn spoken-word captions into a video, in the style short-form apps use, for landscape or vertical footage (local and free: whisper.cpp hears the words on this computer, nothing is uploaded). Styles: bold (big capitals, the spoken word lights up), highlight, reveal, clean, boxed. Works in about 100 languages, including ones written without spaces (Japanese, Chinese, Thai) and right to left (Arabic, Hebrew); pass `language` (en, es, tr, ja...) whenever you know it. The first call downloads a speech model once: 148 MB for English, 574 MB for other languages. Saves <name>-captions.mp4 plus an .srt. Before calling this, call flow_transcribe, show the user the words with any likely mishearings fixed, and get their OK: then pass the agreed words as `text` (matching words keep their timing), so the video is made once, right.",
+      "Burn spoken-word captions into a video (local, free, ~100 languages; pass `language`). Styles: bold, highlight, reveal, clean, boxed. First use downloads a speech model once. Call flow_transcribe first, get the user's OK on the words, then pass them as `text`. Saves <name>-captions.mp4 plus an .srt.",
     inputSchema: shapes.captions,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },

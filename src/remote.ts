@@ -29,6 +29,7 @@ export class RemoteCore implements Core {
   new_project = (a: unknown) => call("new_project", a);
   character = (a: unknown) => call("character", a);
   characters = () => call("characters", {});
+  project = (a: unknown) => call("project", a);
   character_edit = (a: unknown) => call("character_edit", a);
   edit = (a: unknown) => call("edit", a);
   extend = (a: unknown) => call("extend", a);
@@ -46,12 +47,15 @@ export class RemoteCore implements Core {
   caption_setup = captionSetupHere;
 
   // Long waits are split up so no single HTTP request outlives fetch's header timeout.
-  async wait(a: { job_ids?: string[]; timeout_seconds: number }): Promise<unknown> {
+  async wait(a: { job_ids?: string[]; timeout_seconds: number; detail?: boolean; all?: boolean; return_on_change?: boolean }): Promise<unknown> {
     const deadline = Date.now() + a.timeout_seconds * 1000;
+    let chunks = 0;
     for (;;) {
       const left = Math.ceil((deadline - Date.now()) / 1000);
-      const out = (await call("wait", { ...a, timeout_seconds: Math.max(5, Math.min(120, left)) })) as { finished: boolean };
+      // Earlier chunks mark their changes as seen and are not returned, so the last one lists every job.
+      const out = (await call("wait", { ...a, all: a.all || chunks > 0, timeout_seconds: Math.max(5, Math.min(120, left)) })) as { finished: boolean };
       if (out.finished || left <= 120) return out;
+      chunks++;
     }
   }
 }

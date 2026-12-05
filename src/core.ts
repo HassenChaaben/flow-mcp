@@ -8,9 +8,13 @@ import { KOKORO_DEFAULT_VOICE, KOKORO_MB, KOKORO_VOICES, kokoroReady, speakWithK
 import { extractFirstFrame, extractFrameAt, extractLastFrame } from "./chain.js";
 import { burnCaptions, captionedName, captionSetup, previewCaptions, transcribe } from "./captions.js";
 import { presenter } from "./presenter.js";
-import { characterLook, createCharacter, createProject, downloadAsset, downloadCollection, trashAsset, editCharacter, getFlowState, listAssets, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration } from "./flow.js";
+import { characterLook, createCharacter, createProject, openOrCreateProject, downloadAsset, downloadCollection, trashAsset, editCharacter, getFlowState, listAssets, forgetCharacter, listCharacters, rememberCharacter, runAgentBatch, runContinue, runEdit, runExtend, runGeneration, runParallel } from "./flow.js";
+import * as apiEngine from "./api-engine.js";
 import { JobQueue, type Job } from "./queue.js";
-import { BIN, COMPUTER, moveToBin } from "./platform.js";
+import { JobDiff, jobView, summarize } from "./lean.js";
+
+export { jobView };
+import { BIN, COMPUTER, IS_MAC, IS_WIN, moveToBin } from "./platform.js";
 import { TECHNIQUES, techniqueById } from "./techniques.js";
 
 export const OUTPUT_ROOT = process.env.FLOW_MCP_OUTPUT ?? join(homedir(), "flow-mcp-out");
@@ -66,6 +70,14 @@ const sceneSchema = z.object({
     .boolean()
     .optional()
     .describe("Use the previous scene's finished image as an extra reference, so this scene inherits its exact drawing of the characters, style and palette. Best way to keep a set of stills on-model."),
+  parallel: z
+    .boolean()
+    .optional()
+    .describe("Submit this scene together with the other parallel scenes of the call (up to FLOW_MCP_PARALLEL_MAX, default 4, at once) and collect them together: a 60 s film renders in a few batches instead of one job at a time. Not with chain_previous/reference_previous."),
+  builder_lock: z
+    .boolean()
+    .optional()
+    .describe("The prompt already carries its own identity text (written by a prompt builder): add NO character lock and NO stored look to it."),
   chain_previous: z
     .boolean()
     .optional()
@@ -120,7 +132,12 @@ const captionFields = {
 };
 
 export const shapes = {
-  status: { detailed: z.boolean().default(true).describe("false skips the plan/credits readout, which briefly opens Flow's account panel.") },
+  status: {
+    detailed: z.boolean().default(true).describe("false skips the plan/credits readout, which briefly opens Flow's account panel."),
+    playbook: z.enum(["workflow", "models", "prompt_rules", "story", "continuity", "all"]).optional().describe("Return that part of the prompt playbook. Omit for a short hint: read workflow once, the rest when planning scenes."),
+    detail: z.boolean().default(false).describe("Full job view with prompt text. Default is compact."),
+    all: z.boolean().default(false).describe("List every job, not only those that changed since your last call."),
+  },
   generate: {
     project: z.string().min(1).describe("Folder name for the downloaded clips, e.g. 'HotelPromo'."),
     scenes: z.array(sceneSchema).min(1).max(100),
@@ -128,6 +145,9 @@ export const shapes = {
   wait: {
     job_ids: z.array(z.string()).optional().describe("Job ids from a queued call, or the task_id of a call that answered still_working. Default: every queued job."),
     timeout_seconds: z.number().int().min(5).max(900).default(40).describe("An MCP call returns after at most 40 s whatever this says, so call again until finished is true."),
+    detail: z.boolean().default(false).describe("Full job view with prompt text. Default is compact."),
+    all: z.boolean().default(false).describe("List every watched job, not only those that changed since your last call."),
+    return_on_change: z.boolean().default(false).describe("Return as soon as any watched job changes instead of waiting for all to finish."),
   },
   cancel: { job_id: z.string() },
   retry: { job_ids: z.array(z.string()).optional().describe("Jobs to re-queue. Default: every failed job.") },
@@ -379,8 +399,13 @@ export const shapes = {
   discard: { path: z.string().min(1).describe("A saved film, still, narration or whole project folder inside the films folder, to move to this computer's bin (Mac Trash, Windows Recycle Bin).") },
   outputs: {},
   characters: {},
+  project: {
+    name: z.string().min(1).max(80).describe("Project title, e.g. the film slug 'fd-sleep'."),
+    project_id: z.string().regex(/^[0-9a-f-]{36}$/).optional().describe("Id saved from an earlier call: reuse that project when it still opens."),
+  },
   character_edit: {
     name: z.string().min(1).describe("Character to change, as listed by flow_characters."),
+    rename_to: z.string().min(1).max(60).optional().describe("New name for the character (e.g. to retire an old version before creating a better one under the same name)."),
     change: z
       .string()
       .min(1)
@@ -427,20 +452,6 @@ export const shapes = {
 
 type Args<K extends keyof typeof shapes> = z.infer<z.ZodObject<(typeof shapes)[K]>>;
 
-export const jobView = ({ id, status, params, files, attempts, credits, progress, note, error, failed_scenes }: Job) => ({
-  id,
-  status,
-  project: params.output_dir,
-  scene: params.file_stem,
-  prompt: params.prompt,
-  attempts,
-  credits,
-  progress,
-  files,
-  note,
-  error,
-  failed_scenes,
-});
 
 // One implementation runs in whichever process owns the Flow tab; the other process talks to it over HTTP (remote.ts).
 export interface Core {
@@ -458,6 +469,7 @@ export interface Core {
   new_project(a: Args<"new_project">): Promise<unknown>;
   character(a: Args<"character">): Promise<unknown>;
   characters(): Promise<unknown>;
+  project(a: Args<"project">): Promise<unknown>;
   character_edit(a: Args<"character_edit">): Promise<unknown>;
   edit(a: Args<"edit">): Promise<unknown>;
   extend(a: Args<"extend">): Promise<unknown>;
@@ -517,16 +529,32 @@ export class LocalCore implements Core {
       if (!clip) throw new Error(`chain_previous: the previous scene (${chain_from}) produced no video, so this scene was skipped.`);
       job.params.first_frame = await extractLastFrame(clip);
     }
+    if (apiEngine.enabled()) {
+      if (job.params.continue_from) return apiEngine.runContinue(job);
+      if (job.params.agent_scenes) return apiEngine.runAgentBatch(job);
+      if (job.params.edit_asset) return apiEngine.runEdit(job);
+      return apiEngine.runGeneration(job);
+    }
     if (job.params.continue_from) return runContinue(job);
     if (job.params.agent_scenes) return runAgentBatch(job);
     if (job.params.edit_asset) return runEdit(job);
     if (job.params.extend_asset) return runExtend(job);
     return runGeneration(job);
-  });
+  }, (jobs) => (apiEngine.enabled() ? apiEngine.runParallel(jobs) : runParallel(jobs)));
 
-  async status({ detailed }: Args<"status">) {
-    const flow = await getFlowState(detailed && !this.queue.busy);
-    return { flow, pacing: this.queue.pausedReason, output_root: OUTPUT_ROOT, jobs: this.queue.list().map(jobView) };
+  // What the caller was last shown, so polls return only jobs that moved. Per process: after a restart the first call lists all.
+  private diff = new JobDiff();
+
+  async status({ detailed, detail, all }: Args<"status">) {
+    const flow = apiEngine.enabled() ? await apiEngine.state(detailed && !this.queue.busy) : await getFlowState(detailed && !this.queue.busy);
+    const jobs = this.queue.list();
+    return {
+      flow,
+      pacing: this.queue.pausedReason,
+      output_root: OUTPUT_ROOT,
+      summary: summarize(jobs, null),
+      jobs: this.diff.pick(jobs, all).map((j) => jobView(j, detail)),
+    };
   }
 
   async generate({ project, scenes }: Args<"generate">) {
@@ -545,7 +573,8 @@ export class LocalCore implements Core {
     const queued = this.queue.list().filter((j) => j.params.output_dir === output_dir).map((j) => Number(j.params.file_stem.match(/\d+/)?.[0] ?? 0));
     const offset = Math.max(0, ...onDisk, ...queued);
     const jobs: Job[] = [];
-    for (const [i, { chain_previous, reference_previous, technique, outfit, on_screen_text, ...scene }] of scenes.entries()) {
+    const group = `g-${Date.now().toString(36)}`;
+    for (const [i, { chain_previous, reference_previous, technique, parallel: _parallel, builder_lock, outfit, on_screen_text, ...scene }] of scenes.entries()) {
       const phrase = technique ? techniqueById(technique)!.phrase : "";
       // A referenced character must come out identical, not merely similar, so the scene says so explicitly. The
       // wording stays medium-neutral: the same lock has to serve a flat cartoon character and a photoreal avatar.
@@ -553,10 +582,10 @@ export class LocalCore implements Core {
         .filter((r) => r.startsWith("asset:"))
         .map((r) => r.slice(6).trim())
         .filter((n) => characterLook(n) !== undefined || /^[\w .'-]{1,60}$/.test(n));
-      // With an outfit the lock still pins face, hair and build, but the clothes come from the scene: otherwise the
-      // saved look (Skye's denim shirt) fights a costume the prompt asks for.
-      const lock = cast.length
-        ? ` CHARACTER LOCK — ${cast.join(" and ")} must match the reference image exactly, as if copying it: same head shape and size, same face, same eyes, same hair, same skin, same build and proportions,${outfit ? "" : " same clothing items in the same colours,"} same hands, and the same rendering style and level of realism as the reference. Never redesign, ${outfit ? "" : "restyle, "}re-proportion, re-age or re-colour them${outfit ? "" : ", and never swap an item for a similar one"}.${cast
+      // One sentence per character against ITS OWN reference: a single "the reference image" for several people made
+      // the model blend them, and "as if copying it" made it copy the photo's pose and clothes instead of acting.
+      const lock = cast.length && !builder_lock
+        ? ` CHARACTER LOCK — ${cast.map((n) => `${n} looks exactly like the ${n} reference image: same face, eyes, hair, skin, build and proportions`).join("; ")}. Keep their age and rendering realism; the action, pose and outfit come from this prompt.${cast
             .map((n) => (characterLook(n) ? ` ${n} is exactly: ${characterLook(n)}.` : ""))
             .join("")}${outfit ? ` WARDROBE IN THIS SCENE: ${outfit.trim().replace(/\.$/, "")}. This replaces any clothing in the reference image or the description above, and stays identical for the whole scene.` : ""}`
         : "";
@@ -574,6 +603,7 @@ export class LocalCore implements Core {
       jobs.push(
         this.queue.add({
           ...scene,
+          parallel_group: _parallel && !chain_previous && !reference_previous ? group : undefined,
           prompt: `${textFirst}${scene.prompt.trim().replace(/\.?$/, ".")}${phrase ? ` ${phrase}` : ""}${lock}${inherit}${textLast}`,
           chain_from: chain_previous ? jobs[i - 1].id : undefined,
           reference_from: reference_previous ? jobs[i - 1].id : undefined,
@@ -582,20 +612,22 @@ export class LocalCore implements Core {
         }),
       );
     }
-    return { output_dir, jobs: jobs.map(jobView) };
+    return { output_dir, jobs: jobs.map((j) => jobView(j)) };
   }
 
-  async wait({ job_ids, timeout_seconds }: Args<"wait">) {
+  async wait({ job_ids, timeout_seconds, detail, all, return_on_change }: Args<"wait">) {
     const pick = () => (job_ids ? job_ids.map((id) => this.queue.get(id)).filter((j): j is Job => Boolean(j)) : this.queue.list());
+    const active = (js: Job[]) => js.some((j) => j.status === "queued" || j.status === "running");
     const deadline = Date.now() + timeout_seconds * 1000;
-    while (Date.now() < deadline && pick().some((j) => j.status === "queued" || j.status === "running")) {
-      await new Promise((r) => setTimeout(r, 3000));
+    // One-second tick (was three): an in-process fingerprint compare costs nothing, and a finished clip is reported at once.
+    while (Date.now() < deadline && active(pick()) && !(return_on_change && this.diff.changed(pick()))) {
+      await new Promise((r) => setTimeout(r, 1000));
     }
     const jobs = pick();
     return {
-      finished: jobs.every((j) => j.status !== "queued" && j.status !== "running"),
-      pacing: this.queue.pausedReason,
-      jobs: jobs.map(jobView),
+      finished: !active(jobs),
+      summary: summarize(jobs, this.queue.pausedReason),
+      jobs: this.diff.pick(jobs, all).map((j) => jobView(j, detail)),
     };
   }
 
@@ -634,16 +666,17 @@ export class LocalCore implements Core {
       if (again) jobs.push(again);
     }
     if (!jobs.length) throw new Error("Nothing to retry: no failed jobs, and no batch with failed images.");
-    return { jobs: jobs.map(jobView) };
+    return { jobs: jobs.map((j) => jobView(j)) };
   }
 
   async assets({ kind }: Args<"assets">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listAssets()).filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
+    const all = apiEngine.enabled() ? await apiEngine.listAssets() : await listAssets();
+    return all.filter((a) => !kind || a.kind === kind).map(({ name, kind }) => ({ name, kind }));
   }
 
   async download({ project, assets, quality, collection }: Args<"download">) {
-    if (this.queue.busy) throw new Error(BUSY);
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
     if (!assets.length && !collection) throw new Error("Name the assets to download, or a collection.");
     const dir = projectDir(project);
     mkdirSync(dir, { recursive: true });
@@ -651,9 +684,10 @@ export class LocalCore implements Core {
     // Numbering from 1 every call overwrote clips fetched earlier - it destroyed a finished shot once. Carry on from
     // the highest clip-NN already on disk instead.
     let next = Math.max(0, ...readdirSync(dir).map((f) => Number(f.match(/^clip-(\d+)/)?.[1] ?? 0))) + 1;
+    const fetchAsset = apiEngine.enabled() ? apiEngine.downloadAsset : downloadAsset;
     for (const name of assets) {
       try {
-        files.push(...(await downloadAsset(name, join(dir, `clip-${String(next++).padStart(2, "0")}`), quality)));
+        files.push(...(await fetchAsset(name, join(dir, `clip-${String(next++).padStart(2, "0")}`), quality)));
       } catch (err) {
         throw new Error(`${err instanceof Error ? err.message : err} (downloaded so far: ${files.length})`);
       }
@@ -751,7 +785,7 @@ export class LocalCore implements Core {
     // while Flow carries on and charges for it. Re-running then spends twice, which is exactly what happened on
     // 2026-09-20. Flow's own grid is the only honest record, so ask it before starting another paid generation.
     if (!force) {
-      const recent = (await listAssets()).slice(0, 6).filter((a) => a.kind === "video");
+      const recent = (apiEngine.enabled() ? await apiEngine.listAssets() : await listAssets()).slice(0, 6).filter((a) => a.kind === "video");
       const source = from_asset.toLowerCase();
       const echo = recent.find((a) => {
         const n = a.name.toLowerCase();
@@ -792,8 +826,8 @@ export class LocalCore implements Core {
   }
 
   async trash({ name }: Args<"trash">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    return trashAsset(name);
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
+    return apiEngine.enabled() ? apiEngine.trashAsset(name) : trashAsset(name);
   }
 
   async new_project({ title }: Args<"new_project">) {
@@ -803,21 +837,21 @@ export class LocalCore implements Core {
   }
 
   async character(a: Args<"character">) {
-    if (this.queue.busy) throw new Error(BUSY);
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
     if (!a.image && !a.describe) throw new Error("Pass either `describe` (Flow draws the portrait) or `image`.");
-    const made = await createCharacter(a);
+    const made = apiEngine.enabled() ? await apiEngine.createCharacter(a) : await createCharacter(a);
     // Every scene quotes the saved description in its character lock, so a character made from a picture must not
-    // inherit an older description saved under the same name: it described someone else (a "Maya" with a ponytail and
-    // a mustard sweater, when the new picture showed loose hair and a grey tee).
+    // inherit an older description saved under the same name.
     if (a.describe) rememberCharacter(a.name, a.describe);
     else if (a.look) rememberCharacter(a.name, a.look);
     else forgetCharacter(a.name);
     return { ...made, use_as: `asset:${a.name}` };
   }
 
-  async character_edit({ name, change, look }: Args<"character_edit">) {
-    if (this.queue.busy) throw new Error(BUSY);
-    const out = await editCharacter(name, change);
+  async character_edit({ name, change, look, rename_to }: Args<"character_edit">) {
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
+    const out = apiEngine.enabled() ? await apiEngine.editCharacter(name, change, undefined, rename_to) : await editCharacter(name, change, undefined, rename_to);
+    if (rename_to) name = rename_to;
     // Every scene that references the character quotes this description in its character lock, so it has to describe
     // the NEW look - "deep navy coat" left in it would argue with a portrait whose coat is now red.
     if (look) rememberCharacter(name, look);
@@ -825,9 +859,15 @@ export class LocalCore implements Core {
     return { ...out, use_as: `asset:${name}` };
   }
 
+  async project({ name, project_id }: Args<"project">) {
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
+    return apiEngine.enabled() ? apiEngine.openOrCreateProject(name, project_id) : openOrCreateProject(name, project_id);
+  }
+
   async characters() {
-    if (this.queue.busy) throw new Error(BUSY);
-    return (await listCharacters()).map((name) => ({ name, use_as: `asset:${name}` }));
+    if (this.queue.busy && !apiEngine.enabled()) throw new Error(BUSY);
+    const names = apiEngine.enabled() ? await apiEngine.listCharacters() : await listCharacters();
+    return names.map((name) => ({ name, use_as: `asset:${name}` }));
   }
 
   // Panel only: deliberately NOT registered as an MCP tool, so a key typed into Flow Studio never reaches Claude.

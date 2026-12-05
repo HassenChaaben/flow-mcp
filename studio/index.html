@@ -1183,7 +1183,7 @@ let timer, wasActive = false;
 async function poll(detailed = false) {
   clearTimeout(timer);
   try {
-    const active = renderStatus(await api("status", { detailed }));
+    const active = renderStatus(await api("status", { detailed, detail: true, all: true }));
     if (wasActive && !active) { wasActive = false; loadGallery(slateFolder()); return poll(true); }
     wasActive = active; timer = setTimeout(poll, active ? 3000 : 20000);
   } catch { $("#status").innerHTML = `<span class="pill"><i class="tally down"></i>Server offline</span>`; timer = setTimeout(poll, 5000); }
