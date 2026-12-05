@@ -315,6 +315,16 @@ const IMAGE_SIZES: Record<string, string> = { "16:9": "1280*720", "9:16": "720*1
 function videoBody(cfg: ApiConfig, s: Job["params"], model: string, media: MediaRef[]): unknown {
   const duration = s.duration ?? cfg.duration;
   const resolution = s.resolution ? s.resolution.toUpperCase() : cfg.resolution;
+  // wan2.1 / wan2.2 models predate the `media` list: they want img_url (i2v) or first_frame_url + last_frame_url (kf2v).
+  if (/^wan2\.[12]-/i.test(model)) {
+    const url = (t: string) => media.find((m) => m.type === t)?.url;
+    const first = url("first_frame");
+    const last = url("last_frame");
+    const input: Record<string, unknown> = { prompt: s.prompt };
+    if (/kf2v/i.test(model)) Object.assign(input, { first_frame_url: first, ...(last ? { last_frame_url: last } : {}) });
+    else if (first) input.img_url = first;
+    return { model, input, parameters: { resolution, duration, ...cfg.extra_parameters } };
+  }
   return {
     model,
     input: { prompt: s.prompt, ...(media.length ? { media } : {}) },
